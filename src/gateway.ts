@@ -2,7 +2,7 @@
  * cmd-pallet — 2-level local failover HTTP gateway (remote + lazy local FTS5)
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import {
   Agent as HttpAgent,
   createServer,
@@ -21,6 +21,8 @@ import { join } from "node:path";
 import { expandHomePath, type TwoLevelConfig } from "./config.ts";
 import type { FtsCommandIndex } from "./fts-index.ts";
 import type { HealthStatus } from "./mcp-http.ts";
+
+type McpToolsModule = typeof import("./mcp-tools.ts");
 
 const MAX_MCP_BODY_BYTES = 1048576; // 1 MiB
 
@@ -331,12 +333,13 @@ function readRawBody(
   });
 }
 
-async function handleLocalMcpRequest(
+function handleLocalMcpRequest(
   index: FtsCommandIndex | null,
+  mcpTools: McpToolsModule,
   rawStr: string,
   req: IncomingMessage,
   res: ServerResponse
-): Promise<void> {
+): void {
   let rpc: any;
   try {
     rpc = JSON.parse(rawStr);
@@ -398,11 +401,10 @@ async function handleLocalMcpRequest(
   }
 
   if (method === "tools/list") {
-    const { MCP_TOOLS } = await import("./mcp-tools.ts");
     writeMcpPayload(req, res, 200, {
       jsonrpc: "2.0",
       id,
-      result: { tools: MCP_TOOLS },
+      result: { tools: mcpTools.MCP_TOOLS },
     });
     return;
   }
@@ -416,13 +418,12 @@ async function handleLocalMcpRequest(
       });
       return;
     }
-    const { executeMcpTool } = await import("./mcp-tools.ts");
     const toolName = String(params.name || "");
     const toolArgs =
       params.arguments && typeof params.arguments === "object"
         ? (params.arguments as Record<string, unknown>)
         : {};
-    const outcome = executeMcpTool(index, toolName, toolArgs);
+    const outcome = mcpTools.executeMcpTool(index, toolName, toolArgs);
     if (outcome.kind === "unknown_tool") {
       writeMcpPayload(req, res, 200, {
         jsonrpc: "2.0",
@@ -464,8 +465,14 @@ export async function startGatewayServer(
   let consecutiveFailures = 0;
   let remoteSuccessGen = 0;
   let localInitGen = 0;
+  const localIndexDbPath = join(cacheDir, "index.db");
+  let localRepoDir = join(cacheDir, "repo");
   let localIndex: FtsCommandIndex | null = null;
+  let localIndexIno: number | null = null;
+  let localIndexMtimeMs: number | null = null;
   let localInitPromise: Promise<FtsCommandIndex | null> | null = null;
+  let localReloadPromise: Promise<FtsCommandIndex | null> | null = null;
+  let mcpToolsMod: McpToolsModule | null = null;
   let recoveryTimer: NodeJS.Timeout | null = null;
   let lastRemoteMeta: { sha: string; commandCount: number } = {
     sha: "",
@@ -497,6 +504,8 @@ export async function startGatewayServer(
       localIndex.close();
       localIndex = null;
     }
+    localIndexIno = null;
+    localIndexMtimeMs = null;
   };
 
   const closeLocalIndex = async (): Promise<void> => {
@@ -507,15 +516,84 @@ export async function startGatewayServer(
         // ignore
       }
     }
+    if (localReloadPromise) {
+      try {
+        await localReloadPromise;
+      } catch {
+        // ignore
+      }
+    }
     if (localIndex) {
       localIndex.close();
       localIndex = null;
     }
+    localIndexIno = null;
+    localIndexMtimeMs = null;
   };
 
   const ensureLocalIndex = async (): Promise<FtsCommandIndex | null> => {
     if (!config.local.enabled) return null;
-    if (localIndex) return localIndex;
+    if (localIndex) {
+      let currentStat: { ino: number; mtimeMs: number };
+      try {
+        currentStat = statSync(localIndexDbPath);
+      } catch {
+        return localIndex;
+      }
+      if (
+        localIndexIno !== null &&
+        localIndexMtimeMs !== null &&
+        currentStat.ino === localIndexIno &&
+        currentStat.mtimeMs === localIndexMtimeMs
+      ) {
+        return localIndex;
+      }
+      if (!localReloadPromise) {
+        const startGen = remoteSuccessGen;
+        localReloadPromise = (async () => {
+          try {
+            const { FtsCommandIndex } = await import("./fts-index.ts");
+            if (!mcpToolsMod) {
+              mcpToolsMod = await import("./mcp-tools.ts");
+            }
+            if (
+              closed ||
+              remoteSuccessGen !== startGen ||
+              (activeLevel === "remote" && consecutiveFailures === 0) ||
+              !localIndex
+            ) {
+              return localIndex;
+            }
+            const statBeforeOpen = statSync(localIndexDbPath);
+            const nextIndex = FtsCommandIndex.open(localIndexDbPath, localRepoDir);
+            if (
+              closed ||
+              remoteSuccessGen !== startGen ||
+              (activeLevel === "remote" && consecutiveFailures === 0) ||
+              !localIndex
+            ) {
+              nextIndex.close();
+              return localIndex;
+            }
+            const prev = localIndex;
+            localIndex = nextIndex;
+            localIndexIno = statBeforeOpen.ino;
+            localIndexMtimeMs = statBeforeOpen.mtimeMs;
+            prev.close();
+            return nextIndex;
+          } catch (err) {
+            console.error(
+              `[cmd-pallet-gateway] failed to hot-reload ${localIndexDbPath}:`,
+              err instanceof Error ? err.message : String(err)
+            );
+            return localIndex;
+          }
+        })().finally(() => {
+          localReloadPromise = null;
+        });
+      }
+      return localReloadPromise;
+    }
 
     if (localInitPromise) {
       const res = await localInitPromise;
@@ -531,10 +609,12 @@ export async function startGatewayServer(
       const startGen = remoteSuccessGen;
       localInitGen = startGen;
       localInitPromise = (async () => {
-        const indexDbPath = join(cacheDir, "index.db");
         const repoDir = join(cacheDir, "repo");
         const { runOutOfBandIndexWorker } = await import("./index-worker-client.ts");
         const { FtsCommandIndex } = await import("./fts-index.ts");
+        if (!mcpToolsMod) {
+          mcpToolsMod = await import("./mcp-tools.ts");
+        }
         try {
           const syncRes = await runOutOfBandIndexWorker({
             repoUrl: config.local.repoUrl,
@@ -542,7 +622,8 @@ export async function startGatewayServer(
             cacheDir,
             sparsePaths: config.local.sparsePaths,
           });
-          const opened = FtsCommandIndex.open(indexDbPath, syncRes.repoDir);
+          const statBeforeOpen = statSync(localIndexDbPath);
+          const opened = FtsCommandIndex.open(localIndexDbPath, syncRes.repoDir);
           if (
             closed ||
             remoteSuccessGen !== startGen ||
@@ -551,12 +632,16 @@ export async function startGatewayServer(
             opened.close();
             return null;
           }
+          localRepoDir = syncRes.repoDir;
           localIndex = opened;
+          localIndexIno = statBeforeOpen.ino;
+          localIndexMtimeMs = statBeforeOpen.mtimeMs;
           return opened;
         } catch {
-          if (existsSync(indexDbPath)) {
+          if (existsSync(localIndexDbPath)) {
             try {
-              const opened = FtsCommandIndex.open(indexDbPath, repoDir);
+              const statBeforeOpen = statSync(localIndexDbPath);
+              const opened = FtsCommandIndex.open(localIndexDbPath, repoDir);
               if (
                 closed ||
                 remoteSuccessGen !== startGen ||
@@ -565,7 +650,10 @@ export async function startGatewayServer(
                 opened.close();
                 return null;
               }
+              localRepoDir = repoDir;
               localIndex = opened;
+              localIndexIno = statBeforeOpen.ino;
+              localIndexMtimeMs = statBeforeOpen.mtimeMs;
               return opened;
             } catch {
               return null;
@@ -867,7 +955,8 @@ export async function startGatewayServer(
           ? await ensureLocalIndex()
           : null;
       if (fallbackIdx) {
-        await handleLocalMcpRequest(fallbackIdx, rawStr, req, res);
+        const tools = mcpToolsMod ?? (mcpToolsMod = await import("./mcp-tools.ts"));
+        handleLocalMcpRequest(fallbackIdx, tools, rawStr, req, res);
         return;
       }
 
@@ -893,7 +982,8 @@ export async function startGatewayServer(
       });
       return;
     }
-    await handleLocalMcpRequest(idx, rawStr, req, res);
+    const tools = mcpToolsMod ?? (mcpToolsMod = await import("./mcp-tools.ts"));
+    handleLocalMcpRequest(idx, tools, rawStr, req, res);
   };
 
   const server = createServer((req, res) => {

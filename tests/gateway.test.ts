@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -9,6 +9,7 @@ import {
   loadTwoLevelConfig,
   normalizeGatewayMcpUrl,
 } from "../src/config.ts";
+import { buildFtsIndex } from "../src/fts-index.ts";
 import { startGatewayServer } from "../src/gateway.ts";
 import { runStdioBridge } from "../src/stdio-bridge.ts";
 import { startRemoteHttpServer } from "../src/mcp-http.ts";
@@ -1206,6 +1207,205 @@ describe("2-Level Config, Failover Gateway & Stdio Bridge", () => {
         expect(jHttps.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
       } finally {
         await gwHttps.close();
+      }
+    });
+  });
+
+  it("gateway_local_hot_reloads_index_db_atomically_under_concurrent_requests", async () => {
+    await withTempDir(async (dir) => {
+      const localCache = join(dir, "local-cache");
+      const localRepoDir = join(localCache, "repo");
+      const stagingCache = join(dir, "staging-cache");
+      const stagingRepoDir = join(dir, "staging-repo");
+      mkdirSync(join(localRepoDir, "cmds/pi"), { recursive: true });
+      mkdirSync(join(stagingRepoDir, "cmds/pi"), { recursive: true });
+
+      const sha1 = "1111111111111111111111111111111111111111";
+      const sha2 = "2222222222222222222222222222222222222222";
+      const sha3 = "3333333333333333333333333333333333333333";
+
+      writeFileSync(
+        join(localRepoDir, "cmds/pi/cmd-a.md"),
+        "---\ndescription: Initial command A\n---\nBody for cmd-a.\n",
+        "utf-8"
+      );
+      const indexDb = buildFtsIndex({
+        repoDir: localRepoDir,
+        cacheDir: localCache,
+        sha: sha1,
+        commands: [
+          {
+            name: "cmd-a",
+            description: "Initial command A",
+            relPath: "cmds/pi/cmd-a.md",
+            format: "md",
+            sha: sha1,
+          },
+        ],
+      });
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.remote,
+          enabled: false,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          enabled: true,
+          repoUrl: join(dir, "unreachable-remote.git"),
+          cacheDir: localCache,
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        // 1. Initial local query & /healthz check
+        const initHealth = (await (await fetch(`${gw.url}/healthz`)).json()) as any;
+        expect(initHealth.activeLevel).toBe("local");
+        expect(initHealth.sha).toBe(sha1);
+
+        const getARes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 101,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "cmd-a" } },
+          }),
+        });
+        expect(getARes.status).toBe(200);
+        const getAJson = (await getARes.json()) as any;
+        expect(getAJson.result.isError).toBeUndefined();
+        expect(getAJson.result.content[0].text).toContain("Body for cmd-a.");
+
+        // 2. Build next index.db (sha2, cmd-a + cmd-b) out-of-band and stage on same fs
+        writeFileSync(
+          join(stagingRepoDir, "cmds/pi/cmd-a.md"),
+          "---\ndescription: Initial command A\n---\nBody for cmd-a.\n",
+          "utf-8"
+        );
+        writeFileSync(
+          join(stagingRepoDir, "cmds/pi/cmd-b.md"),
+          "---\ndescription: Swapped command B\n---\nBody for cmd-b.\n",
+          "utf-8"
+        );
+        const builtNext = buildFtsIndex({
+          repoDir: stagingRepoDir,
+          cacheDir: stagingCache,
+          sha: sha2,
+          commands: [
+            {
+              name: "cmd-a",
+              description: "Initial command A",
+              relPath: "cmds/pi/cmd-a.md",
+              format: "md",
+              sha: sha2,
+            },
+            {
+              name: "cmd-b",
+              description: "Swapped command B",
+              relPath: "cmds/pi/cmd-b.md",
+              format: "md",
+              sha: sha2,
+            },
+          ],
+        });
+        const nextDb = join(localCache, "index.next.db");
+        renameSync(builtNext, nextDb);
+
+        // 3. Fire concurrent cmd_search & cmd_get requests while atomically swapping index.db
+        const postMcp = async (id: number, name: string, args: Record<string, unknown>) => {
+          const res = await fetch(`${gw.url}/mcp`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: { name, arguments: args },
+            }),
+          });
+          return { status: res.status, json: (await res.json()) as any };
+        };
+
+        const batchPromises: Array<Promise<{ status: number; json: any }>> = [];
+        for (let i = 0; i < 20; i++) {
+          if (i === 7) {
+            writeFileSync(
+              join(localRepoDir, "cmds/pi/cmd-b.md"),
+              "---\ndescription: Swapped command B\n---\nBody for cmd-b.\n",
+              "utf-8"
+            );
+            renameSync(nextDb, indexDb);
+          }
+          batchPromises.push(
+            postMcp(200 + i * 2, "cmd_search", { query: "cmd" }),
+            postMcp(201 + i * 2, "cmd_get", { name: "cmd-a" })
+          );
+        }
+
+        const results = await Promise.all(batchPromises);
+        for (const r of results) {
+          expect(r.status).toBe(200);
+          expect(r.json.error).toBeUndefined();
+          expect(r.json.result?.isError).toBeUndefined();
+        }
+
+        // 4. Immediately after swap, /healthz must reflect sha2 and cmd_get("cmd-b") must succeed
+        const afterHealth = (await (await fetch(`${gw.url}/healthz`)).json()) as any;
+        expect(afterHealth.status).toBe("ok");
+        expect(afterHealth.activeLevel).toBe("local");
+        expect(afterHealth.sha).toBe(sha2);
+        expect(afterHealth.commandCount).toBe(2);
+
+        const getBRes = await postMcp(300, "cmd_get", { name: "cmd-b" });
+        expect(getBRes.status).toBe(200);
+        expect(getBRes.json.result.isError).toBeUndefined();
+        expect(getBRes.json.result.content[0].text).toContain("Body for cmd-b.");
+
+        // 5. Transient corrupt file swap must NOT crash gateway; keeps existing reader until valid swap
+        const badDb = join(localCache, "index.bad.db");
+        writeFileSync(badDb, "corrupt-sqlite-payload", "utf-8");
+        renameSync(badDb, indexDb);
+
+        const duringBad = await postMcp(301, "cmd_get", { name: "cmd-b" });
+        expect(duringBad.status).toBe(200);
+        expect(duringBad.json.result.isError).toBeUndefined();
+        expect(duringBad.json.result.content[0].text).toContain("Body for cmd-b.");
+
+        writeFileSync(
+          join(stagingRepoDir, "cmds/pi/cmd-c.md"),
+          "---\ndescription: Recovered command C\n---\nBody for cmd-c.\n",
+          "utf-8"
+        );
+        const builtV3 = buildFtsIndex({
+          repoDir: stagingRepoDir,
+          cacheDir: stagingCache,
+          sha: sha3,
+          commands: [
+            {
+              name: "cmd-c",
+              description: "Recovered command C",
+              relPath: "cmds/pi/cmd-c.md",
+              format: "md",
+              sha: sha3,
+            },
+          ],
+        });
+        const v3Db = join(localCache, "index.v3.db");
+        renameSync(builtV3, v3Db);
+        renameSync(v3Db, indexDb);
+
+        const recoveredHealth = (await (await fetch(`${gw.url}/healthz`)).json()) as any;
+        expect(recoveredHealth.sha).toBe(sha3);
+        expect(recoveredHealth.commandCount).toBe(1);
+        const getCRes = await postMcp(302, "cmd_get", { name: "cmd-c" });
+        expect(getCRes.status).toBe(200);
+        expect(getCRes.json.result.content[0].text).toContain("Body for cmd-c.");
+      } finally {
+        await gw.close();
       }
     });
   });
