@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { grokCommandName } from "./catalog.ts";
+import { grokCommandName } from "./naming.ts";
 import { fuzzyRankMulti, fuzzyScore, type FuzzyField } from "./fuzzy.ts";
 import { readCommandBody } from "./git-sync.ts";
 import type { IndexedCommandMeta } from "./types.ts";
@@ -316,38 +316,55 @@ export class FtsCommandIndex {
   private fuzzyFallback(query: string): IndexedCommandMeta[] {
     const direct = fuzzyRankMulti(query, this.meta, META_FIELDS);
     if (!/\s+/.test(query)) {
-      return direct.map((s) => s.item);
+      const out: IndexedCommandMeta[] = new Array(direct.length);
+      for (let i = 0; i < direct.length; i++) out[i] = direct[i].item;
+      return out;
     }
 
     const tokens = query.split(/\s+/).filter(Boolean);
-    if (tokens.length <= 1) return direct.map((s) => s.item);
+    if (tokens.length <= 1) {
+      const out: IndexedCommandMeta[] = new Array(direct.length);
+      for (let i = 0; i < direct.length; i++) out[i] = direct[i].item;
+      return out;
+    }
 
-    const directMap = new Map<IndexedCommandMeta, number>();
-    for (const d of direct) directMap.set(d.item, d.score);
+    const directMap =
+      direct.length > 0 ? new Map<IndexedCommandMeta, number>() : null;
+    if (directMap) {
+      for (let i = 0; i < direct.length; i++) {
+        directMap.set(direct[i].item, direct[i].score);
+      }
+    }
 
-    return this.meta
-      .map((item) => {
-        let sum = 0;
-        let allMatch = true;
-        for (const tok of tokens) {
-          let best = 0;
-          for (const f of META_FIELDS) {
-            const w = fuzzyScore(tok, f.text(item)) * f.weight;
-            if (w > best) best = w;
-          }
-          if (best === 0) {
-            allMatch = false;
-            break;
-          }
-          sum += best;
+    const scored: Array<{ item: IndexedCommandMeta; score: number }> = [];
+    for (let i = 0; i < this.meta.length; i++) {
+      const item = this.meta[i];
+      let sum = 0;
+      let allMatch = true;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        const tok = tokens[ti];
+        const sName = fuzzyScore(tok, item.name) * 3;
+        const sDesc = fuzzyScore(tok, item.description) * 2;
+        const sFam = item.family ? fuzzyScore(tok, item.family) : 0;
+        let best = sName > sDesc ? sName : sDesc;
+        if (sFam > best) best = sFam;
+        if (best === 0) {
+          allMatch = false;
+          break;
         }
-        const dScore = directMap.get(item) ?? 0;
-        const score = allMatch ? Math.max(dScore, sum) : dScore;
-        return { item, score };
-      })
-      .filter((s) => s.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map((s) => s.item);
+        sum += best;
+      }
+      const dScore = directMap ? (directMap.get(item) ?? 0) : 0;
+      const score = allMatch ? (dScore > sum ? dScore : sum) : dScore;
+      if (score > 0) {
+        scored.push({ item, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const out: IndexedCommandMeta[] = new Array(scored.length);
+    for (let i = 0; i < scored.length; i++) out[i] = scored[i].item;
+    return out;
   }
 
   get(name: string): (IndexedCommandMeta & { body: string }) | undefined {

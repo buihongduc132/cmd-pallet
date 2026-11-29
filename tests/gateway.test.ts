@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import {
@@ -815,6 +815,397 @@ describe("2-Level Config, Failover Gateway & Stdio Bridge", () => {
         expect(JSON.parse(out2.trim()).result).toEqual({});
       } finally {
         await gw.close();
+      }
+    });
+  });
+
+  it("gateway_streams_sse_passthrough_beyond_timeout_and_cleans_up_on_disconnect", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      let secondChunkTimer: NodeJS.Timeout | null = null;
+      let holdOpenDisconnectSeen = false;
+      let holdOpenTimer: NodeJS.Timeout | null = null;
+      const holdOpenResponses: ServerResponse[] = [];
+
+      const mockRemote = createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              mode: "remote",
+              activeLevel: "remote",
+              sha: "sse-sha",
+              commandCount: 1,
+              rssBytes: process.memoryUsage().rss,
+            })
+          );
+          return;
+        }
+        let body = "";
+        req.on("data", (d) => {
+          body += d.toString("utf-8");
+        });
+        req.on("end", () => {
+          const parsed = JSON.parse(body) as { id?: number };
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache",
+          });
+          if (parsed.id === 10) {
+            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 10, part: 1 })}\n\n`);
+            secondChunkTimer = setTimeout(() => {
+              if (!res.destroyed && !res.writableEnded) {
+                res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 10, part: 2 })}\n\n`);
+              }
+            }, 220);
+          } else {
+            holdOpenResponses.push(res);
+            res.on("close", () => {
+              holdOpenDisconnectSeen = true;
+            });
+            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 11, part: 1 })}\n\n`);
+            holdOpenTimer = setTimeout(() => {
+              if (!res.destroyed && !res.writableEnded) res.end();
+            }, 5000);
+          }
+        });
+      });
+
+      await new Promise<void>((resolveListen) => mockRemote.listen(0, "127.0.0.1", () => resolveListen()));
+      const rAddr = mockRemote.address();
+      if (!rAddr || typeof rAddr === "string") throw new Error("bad addr");
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 120,
+          failureThreshold: 2,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        // 1. Streaming SSE beyond timeoutMs (220ms > 120ms), verifying chunk 1 arrives before stream ends
+        const sseResult = await new Promise<{
+          status: number;
+          contentType: string;
+          cacheControl: string;
+          firstChunkAt: number;
+          endAt: number;
+          text: string;
+        }>((resolveReq, rejectReq) => {
+          const startedAt = Date.now();
+          let firstChunkAt = 0;
+          let text = "";
+          const req = httpRequest(
+            `${gw.url}/mcp`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "text/event-stream",
+              },
+            },
+            (res) => {
+              res.on("data", (chunk: Buffer) => {
+                if (!firstChunkAt) firstChunkAt = Date.now() - startedAt;
+                text += chunk.toString("utf-8");
+              });
+              res.on("end", () => {
+                resolveReq({
+                  status: res.statusCode ?? 0,
+                  contentType: String(res.headers["content-type"] || ""),
+                  cacheControl: String(res.headers["cache-control"] || ""),
+                  firstChunkAt,
+                  endAt: Date.now() - startedAt,
+                  text,
+                });
+              });
+              res.on("error", rejectReq);
+            }
+          );
+          req.on("error", rejectReq);
+          req.end(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "ping", params: {} }));
+        });
+
+        expect(sseResult.status).toBe(200);
+        expect(sseResult.contentType).toContain("text/event-stream");
+        expect(sseResult.cacheControl).toBe("no-cache");
+        expect(sseResult.text).toContain('"part":1');
+        expect(sseResult.text).toContain('"part":2');
+        expect(sseResult.firstChunkAt).toBeLessThan(150);
+        expect(sseResult.endAt).toBeGreaterThanOrEqual(200);
+
+        // 2. Client disconnect tears down upstream SSE stream promptly
+        await new Promise<void>((resolveAbort, rejectAbort) => {
+          const req = httpRequest(
+            `${gw.url}/mcp`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "text/event-stream",
+              },
+            },
+            (res) => {
+              res.once("data", () => {
+                req.destroy();
+                setTimeout(() => resolveAbort(), 60);
+              });
+              res.on("error", () => {
+                // expected on destroy
+              });
+            }
+          );
+          req.on("error", () => {
+            // expected on destroy
+          });
+          req.end(JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping", params: {} }));
+          setTimeout(() => rejectAbort(new Error("SSE disconnect test timed out")), 1500);
+        });
+
+        for (let i = 0; i < 10 && !holdOpenDisconnectSeen; i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(holdOpenDisconnectSeen).toBe(true);
+      } finally {
+        if (secondChunkTimer) clearTimeout(secondChunkTimer);
+        if (holdOpenTimer) clearTimeout(holdOpenTimer);
+        for (const r of holdOpenResponses) {
+          if (!r.destroyed) r.destroy();
+        }
+        await gw.close();
+        mockRemote.closeIdleConnections?.();
+        await new Promise<void>((resolveClose) => mockRemote.close(() => resolveClose()));
+      }
+    });
+  });
+
+  it("gateway_times_out_slow_upstream_body_and_falls_back_to_local", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const openResponses: Array<import("node:http").ServerResponse> = [];
+
+      const mockRemote = createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", mode: "remote", activeLevel: "remote", sha: "s", commandCount: 1, rssBytes: 1 }));
+          return;
+        }
+        openResponses.push(res);
+        // Send headers immediately, then stall the JSON body forever
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.write('{"jsonrpc":"2.0",');
+      });
+      await new Promise<void>((resolveListen) => mockRemote.listen(0, "127.0.0.1", () => resolveListen()));
+      const rAddr = mockRemote.address();
+      if (!rAddr || typeof rAddr === "string") throw new Error("bad addr");
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 150,
+          failureThreshold: 2,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const res = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 77,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+          signal: AbortSignal.timeout(3000),
+        });
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as any;
+        expect(json.id).toBe(77);
+        expect(json.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+      } finally {
+        for (const r of openResponses) {
+          if (!r.destroyed) r.destroy();
+        }
+        await gw.close();
+        mockRemote.closeIdleConnections?.();
+        await new Promise<void>((resolveClose) => mockRemote.close(() => resolveClose()));
+      }
+    });
+  });
+
+  it("gateway_recovers_from_mid_body_upstream_drop_via_local_fallback", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const mockRemote = createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", mode: "remote", activeLevel: "remote", sha: "s", commandCount: 1, rssBytes: 1 }));
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": "120",
+        });
+        res.write('{"jsonrpc":"2.0","id":88');
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 15);
+      });
+      await new Promise<void>((resolveListen) => mockRemote.listen(0, "127.0.0.1", () => resolveListen()));
+      const rAddr = mockRemote.address();
+      if (!rAddr || typeof rAddr === "string") throw new Error("bad addr");
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 500,
+          failureThreshold: 2,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const res = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 88,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as any;
+        expect(json.id).toBe(88);
+        expect(json.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+      } finally {
+        await gw.close();
+        mockRemote.closeIdleConnections?.();
+        await new Promise<void>((resolveClose) => mockRemote.close(() => resolveClose()));
+      }
+    });
+  });
+
+  it("gateway_preserves_4xx_body_and_handles_https_upstream_fallback", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const mockRemote = createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", mode: "remote", activeLevel: "remote", sha: "s", commandCount: 1, rssBytes: 1 }));
+          return;
+        }
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 91, error: { code: -32600, message: "Bad request" } }));
+      });
+      await new Promise<void>((resolveListen) => mockRemote.listen(0, "127.0.0.1", () => resolveListen()));
+      const rAddr = mockRemote.address();
+      if (!rAddr || typeof rAddr === "string") throw new Error("bad addr");
+
+      const gw4xx = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 500,
+          failureThreshold: 2,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache-4xx"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const res400 = await fetch(`${gw4xx.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 91, method: "ping" }),
+        });
+        expect(res400.status).toBe(400);
+        const j400 = (await res400.json()) as any;
+        expect(j400.error.message).toBe("Bad request");
+        const h = (await (await fetch(`${gw4xx.url}/healthz`)).json()) as any;
+        expect(h.activeLevel).toBe("remote");
+      } finally {
+        await gw4xx.close();
+        mockRemote.closeIdleConnections?.();
+        await new Promise<void>((resolveClose) => mockRemote.close(() => resolveClose()));
+      }
+
+      // Unreachable https:// endpoint routes via node:https and falls back cleanly to local
+      const gwHttps = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `https://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 300,
+          failureThreshold: 1,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache-https"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const resHttps = await fetch(`${gwHttps.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 92,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+        });
+        expect(resHttps.status).toBe(200);
+        const jHttps = (await resHttps.json()) as any;
+        expect(jHttps.id).toBe(92);
+        expect(jHttps.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+      } finally {
+        await gwHttps.close();
       }
     });
   });

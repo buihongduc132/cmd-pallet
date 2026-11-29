@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { searchCommands } from "../src/fuzzy.ts";
 import type { ExternalCommand } from "../src/types.ts";
-import { FIXTURE_ROOT, withTempDir } from "./helpers.ts";
+import { withTempDir } from "./helpers.ts";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const binPath = resolve(__dirname, "../bin/cmd-pallet.js");
@@ -91,13 +91,13 @@ describe("Multi-Token Fuzzy Search & EPIPE-Safe Drain", () => {
         const res = spawnSync(
           "bash",
           [
-            "-o",
+            "-eo",
             "pipefail",
             "-c",
             `lines=$("${process.execPath}" "${binPath}" list | head -n 3 | wc -l); echo "lines=$lines"`,
           ],
           {
-            cwd: FIXTURE_ROOT,
+            cwd: dir,
             encoding: "utf-8",
             env: {
               ...process.env,
@@ -108,10 +108,10 @@ describe("Multi-Token Fuzzy Search & EPIPE-Safe Drain", () => {
             },
           }
         );
-        // With pipefail: cmd-pallet exiting 141 (SIGPIPE) or 1 (EPIPE error) would fail; we require exit 0!
-        expect(res.stderr).not.toContain("EPIPE");
-        expect(res.status).toBe(0);
-        expect(res.stdout).toContain("lines=3");
+        // With -eo pipefail: cmd-pallet exiting non-zero (e.g. 141 SIGPIPE or 1 EPIPE) fails bash immediately without masking
+        expect(res.stderr, `stderr (${nodeOpts}): ${res.stderr}`).not.toContain("EPIPE");
+        expect(res.status, `exit=${res.status}, stderr (${nodeOpts}): ${res.stderr}`).toBe(0);
+        expect(res.stdout, `stdout=${res.stdout}, stderr (${nodeOpts}): ${res.stderr}`).toContain("lines=3");
       }
     });
   });

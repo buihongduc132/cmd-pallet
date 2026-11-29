@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { grokCommandName } from "./catalog.ts";
+import { grokCommandName } from "./naming.ts";
 import type {
   GitSyncOptions,
   GitSyncResult,

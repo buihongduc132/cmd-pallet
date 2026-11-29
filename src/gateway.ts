@@ -4,11 +4,19 @@
 
 import { existsSync } from "node:fs";
 import {
+  Agent as HttpAgent,
   createServer,
+  request as httpRequest,
+  type ClientRequest,
   type IncomingMessage,
+  type RequestOptions,
   type Server,
   type ServerResponse,
 } from "node:http";
+import {
+  Agent as HttpsAgent,
+  request as httpsRequest,
+} from "node:https";
 import { join } from "node:path";
 import { expandHomePath, type TwoLevelConfig } from "./config.ts";
 import type { FtsCommandIndex } from "./fts-index.ts";
@@ -20,6 +28,212 @@ export interface GatewayServerHandle {
   server: Server;
   url: string;
   close: () => Promise<void>;
+}
+
+interface UpstreamRequestOptions {
+  method: "GET" | "POST";
+  url: string;
+  headers?: Record<string, string>;
+  body?: Buffer | string;
+  timeoutMs: number;
+  httpAgent?: HttpAgent;
+  httpsAgent?: HttpsAgent;
+  shouldDiscard?: (statusCode: number) => boolean;
+  onResponseStream?: (
+    statusCode: number,
+    headers: IncomingMessage["headers"],
+    upstreamRes: IncomingMessage,
+    upstreamReq: ClientRequest
+  ) => boolean;
+}
+
+type UpstreamResponse =
+  | {
+      kind: "buffered";
+      statusCode: number;
+      headers: IncomingMessage["headers"];
+      body: Buffer;
+      discarded: boolean;
+    }
+  | {
+      kind: "streamed";
+      statusCode: number;
+      headers: IncomingMessage["headers"];
+    };
+
+function getHeaderFirst(
+  headers: IncomingMessage["headers"],
+  name: string
+): string | undefined {
+  const val = headers[name];
+  if (Array.isArray(val)) return val[0];
+  return val;
+}
+
+function requestUpstream(opts: UpstreamRequestOptions): Promise<UpstreamResponse> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(opts.url);
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      reject(new Error(`Unsupported upstream protocol: ${parsed.protocol}`));
+      return;
+    }
+
+    const isHttps = parsed.protocol === "https:";
+    const doRequest = isHttps ? httpsRequest : httpRequest;
+    const timeoutMs = Math.max(1, opts.timeoutMs || 1200);
+    const ctrl = new AbortController();
+    let settled = false;
+    let activeRes: IncomingMessage | null = null;
+    let req: ClientRequest | null = null;
+    let timer: NodeJS.Timeout | null = null;
+
+    const clearTimers = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (req) {
+        req.setTimeout(0);
+        req.removeAllListeners("timeout");
+      }
+    };
+
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      if (activeRes && !activeRes.destroyed) {
+        activeRes.resume();
+      }
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const triggerTimeout = (reason: string): void => {
+      const err = new Error(reason);
+      ctrl.abort(err);
+      fail(err);
+    };
+
+    timer = setTimeout(() => {
+      triggerTimeout(`Upstream request timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
+
+    const reqHeaders: Record<string, string> = { ...(opts.headers || {}) };
+    const bodyBuf =
+      opts.body === undefined
+        ? undefined
+        : Buffer.isBuffer(opts.body)
+          ? opts.body
+          : Buffer.from(opts.body, "utf-8");
+
+    if (bodyBuf !== undefined && reqHeaders["content-length"] === undefined) {
+      reqHeaders["content-length"] = String(bodyBuf.length);
+    }
+
+    const agent = isHttps ? opts.httpsAgent : opts.httpAgent;
+    const reqOpts: RequestOptions = {
+      method: opts.method,
+      headers: reqHeaders,
+      signal: ctrl.signal,
+      ...(agent ? { agent } : {}),
+    };
+
+    req = doRequest(parsed, reqOpts, (res) => {
+      activeRes = res;
+      const statusCode = res.statusCode ?? 0;
+
+      if (opts.shouldDiscard?.(statusCode)) {
+        res.on("error", () => {
+          // ignore drain errors on discarded body
+        });
+        res.resume();
+        if (!settled) {
+          settled = true;
+          clearTimers();
+          resolve({
+            kind: "buffered",
+            statusCode,
+            headers: res.headers,
+            body: Buffer.alloc(0),
+            discarded: true,
+          });
+        }
+        return;
+      }
+
+      if (opts.onResponseStream && req && opts.onResponseStream(statusCode, res.headers, res, req)) {
+        clearTimers();
+        res.socket?.setTimeout(0);
+        const finishStream = (): void => {
+          if (!settled) {
+            settled = true;
+            resolve({
+              kind: "streamed",
+              statusCode,
+              headers: res.headers,
+            });
+          }
+        };
+        res.once("end", finishStream);
+        res.once("close", finishStream);
+        res.on("error", () => {
+          finishStream();
+        });
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let completed = false;
+
+      res.on("data", (chunk: Buffer) => {
+        if (!settled) chunks.push(chunk);
+      });
+      res.on("end", () => {
+        completed = true;
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        resolve({
+          kind: "buffered",
+          statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+          discarded: false,
+        });
+      });
+      res.on("aborted", () => {
+        fail(new Error("Upstream response aborted"));
+      });
+      res.on("close", () => {
+        if (!completed && !settled) {
+          fail(new Error("Upstream response closed prematurely"));
+        }
+      });
+      res.on("error", (err) => fail(err));
+    });
+
+    req.setTimeout(timeoutMs, () => {
+      triggerTimeout(`Upstream socket timeout after ${timeoutMs}ms`);
+    });
+
+    req.on("error", (err) => fail(err));
+
+    if (bodyBuf !== undefined) {
+      req.end(bodyBuf);
+    } else {
+      req.end();
+    }
+  });
 }
 
 function writeJson(
@@ -258,6 +472,16 @@ export async function startGatewayServer(
     commandCount: 0,
   };
   let closed = false;
+  let httpAgent: HttpAgent | undefined;
+  let httpsAgent: HttpsAgent | undefined;
+  const getHttpAgent = (): HttpAgent => {
+    if (!httpAgent) httpAgent = new HttpAgent({ keepAlive: true, maxSockets: 16 });
+    return httpAgent;
+  };
+  const getHttpsAgent = (): HttpsAgent => {
+    if (!httpsAgent) httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 16 });
+    return httpsAgent;
+  };
 
   const stopRecoveryProbe = (): void => {
     if (recoveryTimer) {
@@ -361,19 +585,24 @@ export async function startGatewayServer(
     sha?: string;
     commandCount?: number;
   }> => {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), config.remote.timeoutMs);
     try {
-      const res = await fetch(remoteHealthUrl, {
+      const upstream = await requestUpstream({
         method: "GET",
-        signal: ctrl.signal,
+        url: remoteHealthUrl,
+        headers: { accept: "application/json" },
+        timeoutMs: config.remote.timeoutMs,
+        httpAgent: getHttpAgent(),
+        httpsAgent: getHttpsAgent(),
+        shouldDiscard: (status) => status < 200 || status >= 300,
       });
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
+      if (upstream.kind !== "buffered" || upstream.discarded) {
         return { ok: false };
       }
       try {
-        const json = (await res.json()) as { sha?: string; commandCount?: number };
+        const json = JSON.parse(upstream.body.toString("utf-8")) as {
+          sha?: string;
+          commandCount?: number;
+        };
         return {
           ok: true,
           sha: typeof json.sha === "string" ? json.sha : undefined,
@@ -384,8 +613,6 @@ export async function startGatewayServer(
       }
     } catch {
       return { ok: false };
-    } finally {
-      clearTimeout(timer);
     }
   };
 
@@ -553,47 +780,84 @@ export async function startGatewayServer(
     const rawStr = bodyData.buf.toString("utf-8");
 
     if (activeLevel === "remote") {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), config.remote.timeoutMs);
-      let upstreamRes: Response | null = null;
-      let upstreamErr = false;
-
       try {
-        upstreamRes = await fetch(config.remote.url, {
+        const upstream = await requestUpstream({
           method: "POST",
+          url: config.remote.url,
           headers: {
             "content-type": String(req.headers["content-type"] || "application/json"),
             accept: String(req.headers.accept || "application/json, text/event-stream"),
           },
-          body: rawStr,
-          signal: ctrl.signal,
-        });
-      } catch {
-        upstreamErr = true;
-      } finally {
-        clearTimeout(timer);
-      }
+          body: bodyData.buf,
+          timeoutMs: config.remote.timeoutMs,
+          httpAgent: getHttpAgent(),
+          httpsAgent: getHttpsAgent(),
+          shouldDiscard: (status) => status === 202 || status >= 500,
+          onResponseStream: (statusCode, headers, upstreamRes, upstreamReq) => {
+            if (statusCode >= 500 || statusCode === 202) return false;
+            const ct = getHeaderFirst(headers, "content-type") || "";
+            if (!ct.toLowerCase().includes("text/event-stream")) return false;
 
-      if (!upstreamErr && upstreamRes) {
-        if (upstreamRes.status === 202) {
-          await upstreamRes.body?.cancel().catch(() => {});
+            resetRemoteHealthy();
+            res.writeHead(statusCode, {
+              "content-type": ct,
+              "cache-control": getHeaderFirst(headers, "cache-control") || "no-cache",
+            });
+
+            const onClientClose = (): void => {
+              if (!res.writableEnded) {
+                if (!upstreamRes.destroyed) upstreamRes.destroy();
+                if (!upstreamReq.destroyed) upstreamReq.destroy();
+              }
+            };
+            res.once("close", onClientClose);
+            upstreamRes.on("error", () => {
+              res.off("close", onClientClose);
+              if (!res.destroyed) res.destroy();
+            });
+            upstreamRes.once("close", () => {
+              res.off("close", onClientClose);
+              if (!upstreamRes.complete && !res.writableEnded && !res.destroyed) {
+                res.destroy();
+              }
+            });
+            upstreamRes.once("end", () => {
+              res.off("close", onClientClose);
+            });
+            upstreamRes.pipe(res);
+            return true;
+          },
+        });
+
+        if (upstream.kind === "streamed") {
+          return;
+        }
+        if (upstream.statusCode === 202) {
           resetRemoteHealthy();
           res.writeHead(202);
           res.end();
           return;
         }
-        if (upstreamRes.status < 500) {
+        if (upstream.statusCode < 500) {
           resetRemoteHealthy();
-          const respBuf = Buffer.from(await upstreamRes.arrayBuffer());
-          const ct = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
-          res.writeHead(upstreamRes.status, {
+          const ct =
+            getHeaderFirst(upstream.headers, "content-type") ||
+            "application/json; charset=utf-8";
+          res.writeHead(upstream.statusCode, {
             "content-type": ct,
-            "content-length": String(respBuf.length),
+            "content-length": String(upstream.body.length),
           });
-          res.end(respBuf);
+          res.end(upstream.body);
           return;
         }
-        await upstreamRes.body?.cancel().catch(() => {});
+      } catch {
+        if (res.headersSent) {
+          return;
+        }
+      }
+
+      if (res.headersSent) {
+        return;
       }
 
       const fail = await recordRemoteFailure();
@@ -668,6 +932,8 @@ export async function startGatewayServer(
   const close = async (): Promise<void> => {
     closed = true;
     stopRecoveryProbe();
+    httpAgent?.destroy();
+    httpsAgent?.destroy();
     const closePromise = new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
