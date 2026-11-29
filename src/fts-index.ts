@@ -1,0 +1,387 @@
+/**
+ * cmd-pallet — low-RAM SQLite FTS5 disk index with atomic swap & fuzzy fallback
+ */
+
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { grokCommandName } from "./catalog.ts";
+import { fuzzyRankMulti, fuzzyScore, type FuzzyField } from "./fuzzy.ts";
+import { readCommandBody } from "./git-sync.ts";
+import type { IndexedCommandMeta } from "./types.ts";
+
+const FTS5_OPERATORS = new Set(["AND", "OR", "NOT", "NEAR"]);
+
+export function sanitizeFtsQuery(query: string): string {
+  const raw = String(query || "").trim();
+  if (!raw) return "";
+
+  const tokens = raw
+    .split(/[^\p{L}\p{N}]+/u)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0 && !FTS5_OPERATORS.has(t));
+
+  if (tokens.length === 0) return "";
+  return tokens.map((t) => `"${t.replace(/"/g, "")}"*`).join(" ");
+}
+
+export interface BuildFtsIndexOptions {
+  repoDir: string;
+  cacheDir: string;
+  sha: string;
+  commands: IndexedCommandMeta[];
+}
+
+export function buildFtsIndex(opts: BuildFtsIndexOptions): string {
+  mkdirSync(opts.cacheDir, { recursive: true });
+  const safeSha = opts.sha.replace(/[^a-zA-Z0-9_-]/g, "") || "unknown";
+  const tempPath = join(opts.cacheDir, `index.${safeSha}.db`);
+  const finalPath = join(opts.cacheDir, "index.db");
+
+  if (existsSync(tempPath)) {
+    rmSync(tempPath, { force: true });
+  }
+
+  const writer = new DatabaseSync(tempPath);
+  let closed = false;
+  try {
+    writer.exec("PRAGMA journal_mode = DELETE;");
+    writer.exec(`
+      CREATE TABLE index_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE commands_meta (
+        name TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        argument_hint TEXT NOT NULL,
+        family TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        format TEXT NOT NULL,
+        sha TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE commands_fts USING fts5(
+        name,
+        description,
+        argument_hint,
+        family,
+        body,
+        tokenize='unicode61'
+      );
+    `);
+
+    writer
+      .prepare("INSERT INTO index_meta (key, value) VALUES ('sha', ?)")
+      .run(opts.sha);
+
+    const insertMeta = writer.prepare(
+      `INSERT INTO commands_meta (name, description, argument_hint, family, rel_path, format, sha)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertFts = writer.prepare(
+      `INSERT INTO commands_fts (name, description, argument_hint, family, body)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+
+    writer.exec("BEGIN;");
+    try {
+      for (const cmd of opts.commands) {
+        const body = readCommandBody(opts.repoDir, cmd.relPath);
+        insertMeta.run(
+          cmd.name,
+          cmd.description || "",
+          cmd.argumentHint || "",
+          cmd.family || "",
+          cmd.relPath,
+          cmd.format || "md",
+          opts.sha || cmd.sha
+        );
+        insertFts.run(
+          cmd.name,
+          cmd.description || "",
+          cmd.argumentHint || "",
+          cmd.family || "",
+          body
+        );
+      }
+      writer.exec("COMMIT;");
+    } catch (err) {
+      try {
+        writer.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+
+    writer.exec("PRAGMA optimize;");
+    writer.close();
+    closed = true;
+
+    renameSync(tempPath, finalPath);
+
+    // Unlink any stale index.<oldSha>.db files
+    for (const entry of readdirSync(opts.cacheDir)) {
+      if (
+        entry !== "index.db" &&
+        /^index\..+\.db(?:-(?:wal|shm|journal))?$/.test(entry)
+      ) {
+        rmSync(join(opts.cacheDir, entry), { force: true });
+      }
+    }
+
+    return finalPath;
+  } catch (err) {
+    if (!closed) {
+      try {
+        writer.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    rmSync(tempPath, { force: true });
+    throw err;
+  }
+}
+
+export interface IndexPragmas {
+  journalMode: string;
+  queryOnly: number;
+  cacheSize: number;
+  mmapSize: number;
+}
+
+const META_FIELDS: FuzzyField<IndexedCommandMeta>[] = [
+  { text: (c) => c.name || "", weight: 3 },
+  { text: (c) => c.description || "", weight: 2 },
+  { text: (c) => c.family || "", weight: 1 },
+];
+
+export class FtsCommandIndex {
+  private readonly db: DatabaseSync;
+  private readonly repoDir: string;
+  private readonly meta: IndexedCommandMeta[];
+  private readonly byName: Map<string, IndexedCommandMeta>;
+  private readonly indexSha: string;
+  private closed = false;
+
+  private constructor(
+    db: DatabaseSync,
+    repoDir: string,
+    meta: IndexedCommandMeta[],
+    indexSha: string
+  ) {
+    this.db = db;
+    this.repoDir = repoDir;
+    this.meta = meta;
+    this.byName = new Map();
+    for (const item of meta) {
+      this.byName.set(item.name.toLowerCase(), item);
+    }
+    this.indexSha = indexSha;
+  }
+
+  static open(indexDbPath: string, repoDir: string): FtsCommandIndex {
+    const db = new DatabaseSync(indexDbPath, { readOnly: true });
+    db.exec("PRAGMA query_only = ON; PRAGMA cache_size = -512; PRAGMA mmap_size = 0;");
+
+    const rows = db
+      .prepare(
+        `SELECT name, description, argument_hint, family, rel_path, format, sha
+         FROM commands_meta
+         ORDER BY name ASC`
+      )
+      .all() as Array<{
+      name: string;
+      description: string;
+      argument_hint: string;
+      family: string;
+      rel_path: string;
+      format: string;
+      sha: string;
+    }>;
+
+    const meta: IndexedCommandMeta[] = rows.map((r) => ({
+      name: r.name,
+      description: r.description,
+      argumentHint: r.argument_hint || undefined,
+      family: r.family || undefined,
+      relPath: r.rel_path,
+      format: "md",
+      sha: r.sha,
+    }));
+
+    let indexSha = meta[0]?.sha || "";
+    if (!indexSha) {
+      try {
+        const shaRow = db
+          .prepare("SELECT value FROM index_meta WHERE key = 'sha'")
+          .get() as { value?: string } | undefined;
+        if (shaRow?.value) indexSha = shaRow.value;
+      } catch {
+        // index_meta optional
+      }
+    }
+
+    return new FtsCommandIndex(db, repoDir, meta, indexSha);
+  }
+
+  getPragmas(): IndexPragmas {
+    const jm = this.db.prepare("PRAGMA journal_mode").get() as
+      | { journal_mode?: string }
+      | undefined;
+    const qo = this.db.prepare("PRAGMA query_only").get() as
+      | { query_only?: number }
+      | undefined;
+    const cs = this.db.prepare("PRAGMA cache_size").get() as
+      | { cache_size?: number }
+      | undefined;
+    const ms = this.db.prepare("PRAGMA mmap_size").get() as
+      | { mmap_size?: number }
+      | undefined;
+
+    return {
+      journalMode: String(jm?.journal_mode ?? ""),
+      queryOnly: Number(qo?.query_only ?? 0),
+      cacheSize: Number(cs?.cache_size ?? 0),
+      mmapSize: Number(ms?.mmap_size ?? 0),
+    };
+  }
+
+  list(): IndexedCommandMeta[] {
+    return this.meta;
+  }
+
+  metaCount(): number {
+    return this.meta.length;
+  }
+
+  sha(): string {
+    return this.indexSha;
+  }
+
+  search(query: string, limit = 50): IndexedCommandMeta[] {
+    const q = String(query || "").trim();
+    if (!q) {
+      return this.meta.slice(0, limit);
+    }
+
+    const results: IndexedCommandMeta[] = [];
+    const seen = new Set<string>();
+
+    const ftsQuery = sanitizeFtsQuery(q);
+    if (ftsQuery && !this.closed) {
+      try {
+        const rows = this.db
+          .prepare(
+            `SELECT name FROM commands_fts
+             WHERE commands_fts MATCH ?
+             ORDER BY bm25(commands_fts, 3.0, 2.0, 1.5, 1.0, 1.0)
+             LIMIT ?`
+          )
+          .all(ftsQuery, limit) as Array<{ name: string }>;
+
+        for (const row of rows) {
+          const hit = this.byName.get(row.name.toLowerCase());
+          if (hit && !seen.has(hit.name)) {
+            seen.add(hit.name);
+            results.push(hit);
+          }
+        }
+      } catch {
+        // fall through to fuzzy fallback
+      }
+    }
+
+    if (results.length < limit) {
+      const fuzzyHits = this.fuzzyFallback(q);
+      for (const hit of fuzzyHits) {
+        if (!seen.has(hit.name)) {
+          seen.add(hit.name);
+          results.push(hit);
+          if (results.length >= limit) break;
+        }
+      }
+    }
+
+    return results.slice(0, limit);
+  }
+
+  private fuzzyFallback(query: string): IndexedCommandMeta[] {
+    const direct = fuzzyRankMulti(query, this.meta, META_FIELDS);
+    if (!/\s+/.test(query)) {
+      return direct.map((s) => s.item);
+    }
+
+    const tokens = query.split(/\s+/).filter(Boolean);
+    if (tokens.length <= 1) return direct.map((s) => s.item);
+
+    const directMap = new Map<IndexedCommandMeta, number>();
+    for (const d of direct) directMap.set(d.item, d.score);
+
+    return this.meta
+      .map((item) => {
+        let sum = 0;
+        let allMatch = true;
+        for (const tok of tokens) {
+          let best = 0;
+          for (const f of META_FIELDS) {
+            const w = fuzzyScore(tok, f.text(item)) * f.weight;
+            if (w > best) best = w;
+          }
+          if (best === 0) {
+            allMatch = false;
+            break;
+          }
+          sum += best;
+        }
+        const dScore = directMap.get(item) ?? 0;
+        const score = allMatch ? Math.max(dScore, sum) : dScore;
+        return { item, score };
+      })
+      .filter((s) => s.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((s) => s.item);
+  }
+
+  get(name: string): (IndexedCommandMeta & { body: string }) | undefined {
+    const raw = String(name || "").replace(/^\/+/, "").trim();
+    if (!raw) return undefined;
+
+    const qLower = raw.toLowerCase();
+    const qUnderToDash = raw.replace(/__/g, "-").toLowerCase();
+    const qDashed = grokCommandName(raw);
+
+    let match = this.byName.get(qLower);
+    if (!match) {
+      match = this.meta.find((m) => {
+        const mLower = m.name.toLowerCase();
+        const mUnderToDash = m.name.replace(/__/g, "-").toLowerCase();
+        const mDashed = grokCommandName(m.name);
+        return (
+          mLower === qLower ||
+          mUnderToDash === qUnderToDash ||
+          mUnderToDash === qLower ||
+          mLower === qUnderToDash ||
+          mDashed === qDashed
+        );
+      });
+    }
+
+    if (!match) return undefined;
+    const body = readCommandBody(this.repoDir, match.relPath);
+    return { ...match, body };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+}

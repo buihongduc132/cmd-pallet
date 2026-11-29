@@ -1,0 +1,212 @@
+import { describe, it, expect } from "vitest";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  sanitizeFtsQuery,
+  buildFtsIndex,
+  FtsCommandIndex,
+} from "../src/fts-index.ts";
+import type { IndexedCommandMeta } from "../src/types.ts";
+import { withTempDir } from "./helpers.ts";
+
+function setupRepoFixtures(baseDir: string): { repoDir: string; commands: IndexedCommandMeta[] } {
+  const repoDir = join(baseDir, "repo");
+  mkdirSync(join(repoDir, "cmds/pi"), { recursive: true });
+  mkdirSync(join(repoDir, "cmds/opencode/ospx"), { recursive: true });
+
+  writeFileSync(
+    join(repoDir, "cmds/pi/spb-plan.md"),
+    "---\ndescription: Superpower planning workflow\nargument-hint: \"<design>\"\n---\n\nCreate an implementation plan for foo and bar.\n",
+    "utf-8"
+  );
+  writeFileSync(
+    join(repoDir, "cmds/pi/mqa-drive-chain.md"),
+    "---\ndescription: Drive Multica ticket chain\nargument-hint: \"<ticket>\"\n---\n\nSleep-check-unblock a Multica staged ticket chain.\n",
+    "utf-8"
+  );
+  writeFileSync(
+    join(repoDir, "cmds/pi/foo-helper.md"),
+    "---\ndescription: Foo bar helper\n---\n\nFoo bar baz body.\n",
+    "utf-8"
+  );
+  writeFileSync(
+    join(repoDir, "cmds/opencode/ospx/01-ospx-onboard.md"),
+    "---\ndescription: Guided OpenSpec onboarding\n---\n\nWalk through OpenSpec cycle.\n",
+    "utf-8"
+  );
+
+  const sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+  const commands: IndexedCommandMeta[] = [
+    {
+      name: "spb-plan",
+      description: "Superpower planning workflow",
+      argumentHint: "<design>",
+      family: "spb",
+      relPath: "cmds/pi/spb-plan.md",
+      format: "md",
+      sha,
+    },
+    {
+      name: "mqa-drive-chain",
+      description: "Drive Multica ticket chain",
+      argumentHint: "<ticket>",
+      family: "mqa",
+      relPath: "cmds/pi/mqa-drive-chain.md",
+      format: "md",
+      sha,
+    },
+    {
+      name: "foo-helper",
+      description: "Foo bar helper",
+      family: "foo",
+      relPath: "cmds/pi/foo-helper.md",
+      format: "md",
+      sha,
+    },
+    {
+      name: "ospx__01-ospx-onboard",
+      description: "Guided OpenSpec onboarding",
+      family: "ospx",
+      relPath: "cmds/opencode/ospx/01-ospx-onboard.md",
+      format: "md",
+      sha,
+    },
+  ];
+
+  return { repoDir, commands };
+}
+
+describe("SQLite FTS5 Low-RAM Index", () => {
+  it("buildFtsIndex_atomic_swap_delete_journal_and_cleanup", async () => {
+    await withTempDir((dir) => {
+      const { repoDir, commands } = setupRepoFixtures(dir);
+      const cacheDir = join(dir, "cache");
+      mkdirSync(cacheDir, { recursive: true });
+      // Create a stale index.<oldSha>.db file to verify cleanup
+      writeFileSync(join(cacheDir, "index.oldsha1234.db"), "stale", "utf-8");
+
+      const indexDbPath = buildFtsIndex({
+        repoDir,
+        cacheDir,
+        sha: "newsha5678",
+        commands: commands.map((c) => ({ ...c, sha: "newsha5678" })),
+      });
+
+      expect(indexDbPath).toBe(join(cacheDir, "index.db"));
+      expect(existsSync(indexDbPath)).toBe(true);
+      expect(existsSync(join(cacheDir, "index.db-wal"))).toBe(false);
+      expect(existsSync(join(cacheDir, "index.db-shm"))).toBe(false);
+      const files = readdirSync(cacheDir);
+      expect(files).toEqual(["index.db"]);
+
+      const idx = FtsCommandIndex.open(indexDbPath, repoDir);
+      try {
+        const pragmas = idx.getPragmas();
+        expect(pragmas.journalMode).toBe("delete");
+        expect(pragmas.queryOnly).toBe(1);
+        expect(pragmas.cacheSize).toBe(-512);
+        expect(pragmas.mmapSize).toBe(0);
+        expect(idx.metaCount()).toBe(4);
+        expect(idx.sha()).toBe("newsha5678");
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it("search_sanitizes_fts5_special_chars", async () => {
+    await withTempDir((dir) => {
+      const { repoDir, commands } = setupRepoFixtures(dir);
+      const cacheDir = join(dir, "cache");
+      const dbPath = buildFtsIndex({ repoDir, cacheDir, sha: "sha1", commands });
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+
+      try {
+        expect(sanitizeFtsQuery('"foo" AND NOT bar')).not.toContain("NOT");
+        expect(idx.search("spb-plan").map((c) => c.name)).toContain("spb-plan");
+        expect(idx.search("ospx:01").map((c) => c.name)).toContain("ospx__01-ospx-onboard");
+        expect(() => idx.search('"foo" AND NOT bar')).not.toThrow();
+        expect(idx.search('"foo" AND NOT bar').map((c) => c.name)).toContain("foo-helper");
+        expect(idx.search("mqa-drive*").map((c) => c.name)).toContain("mqa-drive-chain");
+        expect(() => idx.search("--- ::: *** ()")).not.toThrow();
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it("search_falls_back_to_fuzzy_on_subsequence", async () => {
+    await withTempDir((dir) => {
+      const { repoDir, commands } = setupRepoFixtures(dir);
+      const cacheDir = join(dir, "cache");
+      const dbPath = buildFtsIndex({ repoDir, cacheDir, sha: "sha1", commands });
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+
+      try {
+        const hits = idx.search("spbpln");
+        expect(hits.length).toBeGreaterThan(0);
+        expect(hits[0].name).toBe("spb-plan");
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it("get_reads_body_on_demand_and_normalizes_name", async () => {
+    await withTempDir((dir) => {
+      const { repoDir, commands } = setupRepoFixtures(dir);
+      const cacheDir = join(dir, "cache");
+      const dbPath = buildFtsIndex({ repoDir, cacheDir, sha: "sha1", commands });
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+
+      try {
+        const spb = idx.get("/SPB-PLAN");
+        expect(spb).toBeDefined();
+        expect(spb!.name).toBe("spb-plan");
+        expect(spb!.body).toContain("Create an implementation plan for foo and bar.");
+
+        const ospx = idx.get("ospx-01-ospx-onboard");
+        expect(ospx).toBeDefined();
+        expect(ospx!.name).toBe("ospx__01-ospx-onboard");
+        expect(ospx!.body).toContain("Walk through OpenSpec cycle.");
+
+        expect(idx.get("missing-cmd")).toBeUndefined();
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it("failed_build_preserves_prior_index_db", async () => {
+    await withTempDir((dir) => {
+      const { repoDir, commands } = setupRepoFixtures(dir);
+      const cacheDir = join(dir, "cache");
+      const dbPath = buildFtsIndex({ repoDir, cacheDir, sha: "goodsha", commands });
+
+      const brokenCommands: IndexedCommandMeta[] = [
+        ...commands,
+        {
+          name: "broken-cmd",
+          description: "Broken",
+          relPath: "../../etc/passwd",
+          format: "md",
+          sha: "badsha",
+        },
+      ];
+
+      expect(() =>
+        buildFtsIndex({ repoDir, cacheDir, sha: "badsha", commands: brokenCommands })
+      ).toThrow();
+
+      // Prior index.db must still be intact and readable
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+      try {
+        expect(idx.sha()).toBe("goodsha");
+        expect(idx.metaCount()).toBe(4);
+        expect(idx.get("spb-plan")?.body).toContain("Create an implementation plan");
+      } finally {
+        idx.close();
+      }
+    });
+  });
+});
