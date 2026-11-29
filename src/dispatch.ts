@@ -586,12 +586,15 @@ export async function dispatch(
       return EXIT_CODES.USAGE_ERROR;
     }
     try {
-      const { loadTwoLevelConfig } = await import("./config.ts");
+      const { loadTwoLevelConfig, normalizeGatewayMcpUrl } = await import("./config.ts");
       const { runStdioBridge } = await import("./stdio-bridge.ts");
       const cfg = loadTwoLevelConfig(env, opts.config);
-      const gatewayUrl =
-        opts.url || `http://${cfg.gateway.host}:${cfg.gateway.port}/mcp`;
-      await runStdioBridge({ gatewayUrl });
+      const rawGatewayUrl =
+        opts.url ||
+        env.CMD_PALLET_GATEWAY_URL ||
+        `http://${cfg.gateway.host}:${cfg.gateway.port}/mcp`;
+      const gatewayUrl = normalizeGatewayMcpUrl(rawGatewayUrl);
+      await runStdioBridge({ gatewayUrl, env });
       return EXIT_CODES.OK;
     } catch (err: any) {
       stderr.write(`bridge error: ${err?.message || "Bridge failed"}\n`);

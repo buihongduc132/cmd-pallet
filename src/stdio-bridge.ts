@@ -4,13 +4,14 @@
 
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { loadTwoLevelConfig } from "./config.ts";
+import { loadTwoLevelConfig, normalizeGatewayMcpUrl } from "./config.ts";
 
 export interface StdioBridgeOptions {
   gatewayUrl?: string;
   stdin?: Readable;
   stdout?: Writable;
   timeoutMs?: number;
+  env?: Record<string, string | undefined>;
 }
 
 function parseSseDataLines(raw: string): string[] {
@@ -25,9 +26,13 @@ function parseSseDataLines(raw: string): string[] {
 }
 
 export async function runStdioBridge(opts?: StdioBridgeOptions): Promise<void> {
-  const cfg = loadTwoLevelConfig();
-  const gatewayUrl =
-    opts?.gatewayUrl || `http://${cfg.gateway.host}:${cfg.gateway.port}/mcp`;
+  const env = opts?.env ?? process.env;
+  const cfg = loadTwoLevelConfig(env);
+  const gatewayUrl = normalizeGatewayMcpUrl(
+    opts?.gatewayUrl ||
+      env.CMD_PALLET_GATEWAY_URL ||
+      `http://${cfg.gateway.host}:${cfg.gateway.port}/mcp`
+  );
   const stdin = opts?.stdin ?? process.stdin;
   const stdout = opts?.stdout ?? process.stdout;
   const timeoutMs = opts?.timeoutMs ?? 15_000;

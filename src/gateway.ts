@@ -60,6 +60,27 @@ function writeMcpPayload(
   writeJson(res, statusCode, payload);
 }
 
+function extractJsonRpcId(rawStr: string): string | number | null {
+  try {
+    const parsed = JSON.parse(rawStr);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      "id" in parsed &&
+      parsed.id !== undefined
+    ) {
+      const id = (parsed as { id: unknown }).id;
+      if (typeof id === "string" || typeof id === "number" || id === null) {
+        return id;
+      }
+    }
+  } catch {
+    // ignore invalid JSON
+  }
+  return null;
+}
+
 function readRawBody(
   req: IncomingMessage,
   maxBytes: number
@@ -67,23 +88,32 @@ function readRawBody(
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let oversized = false;
+    let settled = false;
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        oversized = true;
+        settled = true;
         chunks.length = 0;
+        req.pause();
+        resolve({ oversized: true, buf: Buffer.alloc(0) });
         return;
       }
-      if (!oversized) chunks.push(chunk);
+      chunks.push(chunk);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       resolve({
-        oversized,
-        buf: oversized ? Buffer.alloc(0) : Buffer.concat(chunks),
+        oversized: false,
+        buf: Buffer.concat(chunks),
       });
     });
-    req.on("error", (err) => reject(err));
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -190,7 +220,10 @@ async function handleLocalMcpRequest(
     writeMcpPayload(req, res, 200, {
       jsonrpc: "2.0",
       id,
-      result: { content: [{ type: "text", text: outcome.text }] },
+      result: {
+        content: [{ type: "text", text: outcome.text }],
+        ...(outcome.isError ? { isError: true } : {}),
+      },
     });
     return;
   }
@@ -215,6 +248,8 @@ export async function startGatewayServer(
 
   let activeLevel: "remote" | "local" = config.remote.enabled ? "remote" : "local";
   let consecutiveFailures = 0;
+  let remoteSuccessGen = 0;
+  let localInitGen = 0;
   let localIndex: FtsCommandIndex | null = null;
   let localInitPromise: Promise<FtsCommandIndex | null> | null = null;
   let recoveryTimer: NodeJS.Timeout | null = null;
@@ -228,6 +263,15 @@ export async function startGatewayServer(
     if (recoveryTimer) {
       clearInterval(recoveryTimer);
       recoveryTimer = null;
+    }
+  };
+
+  const resetRemoteHealthy = (): void => {
+    consecutiveFailures = 0;
+    remoteSuccessGen += 1;
+    if (localIndex) {
+      localIndex.close();
+      localIndex = null;
     }
   };
 
@@ -249,30 +293,37 @@ export async function startGatewayServer(
     if (!config.local.enabled) return null;
     if (localIndex) return localIndex;
 
+    if (localInitPromise) {
+      const res = await localInitPromise;
+      if (res || closed || (activeLevel === "remote" && consecutiveFailures === 0)) {
+        return res;
+      }
+      if (localInitGen === remoteSuccessGen) {
+        return null;
+      }
+    }
+
     if (!localInitPromise) {
+      const startGen = remoteSuccessGen;
+      localInitGen = startGen;
       localInitPromise = (async () => {
         const indexDbPath = join(cacheDir, "index.db");
         const repoDir = join(cacheDir, "repo");
-        const { FtsCommandIndex, buildFtsIndex } = await import("./fts-index.ts");
+        const { runOutOfBandIndexWorker } = await import("./index-worker-client.ts");
+        const { FtsCommandIndex } = await import("./fts-index.ts");
         try {
-          const { loadCommandsFromSparseDir, syncFromRemote } = await import("./git-sync.ts");
-          const syncRes = await syncFromRemote({
+          const syncRes = await runOutOfBandIndexWorker({
             repoUrl: config.local.repoUrl,
             branch: config.local.branch || "main",
             cacheDir,
             sparsePaths: config.local.sparsePaths,
           });
-          if (syncRes.changed || !existsSync(indexDbPath)) {
-            const cmds = loadCommandsFromSparseDir(syncRes.repoDir, syncRes.sha);
-            buildFtsIndex({
-              repoDir: syncRes.repoDir,
-              cacheDir,
-              sha: syncRes.sha,
-              commands: cmds,
-            });
-          }
           const opened = FtsCommandIndex.open(indexDbPath, syncRes.repoDir);
-          if (closed || activeLevel === "remote") {
+          if (
+            closed ||
+            remoteSuccessGen !== startGen ||
+            (activeLevel === "remote" && consecutiveFailures === 0)
+          ) {
             opened.close();
             return null;
           }
@@ -280,13 +331,21 @@ export async function startGatewayServer(
           return opened;
         } catch {
           if (existsSync(indexDbPath)) {
-            const opened = FtsCommandIndex.open(indexDbPath, repoDir);
-            if (closed || activeLevel === "remote") {
-              opened.close();
+            try {
+              const opened = FtsCommandIndex.open(indexDbPath, repoDir);
+              if (
+                closed ||
+                remoteSuccessGen !== startGen ||
+                (activeLevel === "remote" && consecutiveFailures === 0)
+              ) {
+                opened.close();
+                return null;
+              }
+              localIndex = opened;
+              return opened;
+            } catch {
               return null;
             }
-            localIndex = opened;
-            return opened;
           }
           return null;
         }
@@ -310,6 +369,7 @@ export async function startGatewayServer(
         signal: ctrl.signal,
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         return { ok: false };
       }
       try {
@@ -340,10 +400,10 @@ export async function startGatewayServer(
       const probe = await probeRemoteHealth();
       if (probe.ok && !closed) {
         activeLevel = "remote";
-        consecutiveFailures = 0;
         if (probe.sha !== undefined) lastRemoteMeta.sha = probe.sha;
         if (probe.commandCount !== undefined) lastRemoteMeta.commandCount = probe.commandCount;
         stopRecoveryProbe();
+        resetRemoteHealthy();
         await closeLocalIndex();
       }
     }, interval);
@@ -380,7 +440,7 @@ export async function startGatewayServer(
       if (activeLevel === "remote") {
         const probe = await probeRemoteHealth();
         if (probe.ok) {
-          consecutiveFailures = 0;
+          resetRemoteHealthy();
           if (probe.sha !== undefined) lastRemoteMeta.sha = probe.sha;
           if (probe.commandCount !== undefined) lastRemoteMeta.commandCount = probe.commandCount;
           const status: HealthStatus = {
@@ -474,6 +534,9 @@ export async function startGatewayServer(
     }
 
     if (bodyData.oversized) {
+      res.once("finish", () => {
+        if (!req.destroyed) req.destroy();
+      });
       writeJson(
         res,
         413,
@@ -513,13 +576,14 @@ export async function startGatewayServer(
 
       if (!upstreamErr && upstreamRes) {
         if (upstreamRes.status === 202) {
-          consecutiveFailures = 0;
+          await upstreamRes.body?.cancel().catch(() => {});
+          resetRemoteHealthy();
           res.writeHead(202);
           res.end();
           return;
         }
         if (upstreamRes.status < 500) {
-          consecutiveFailures = 0;
+          resetRemoteHealthy();
           const respBuf = Buffer.from(await upstreamRes.arrayBuffer());
           const ct = upstreamRes.headers.get("content-type") || "application/json; charset=utf-8";
           res.writeHead(upstreamRes.status, {
@@ -529,26 +593,29 @@ export async function startGatewayServer(
           res.end(respBuf);
           return;
         }
+        await upstreamRes.body?.cancel().catch(() => {});
       }
 
       const fail = await recordRemoteFailure();
-      if (fail.tripped) {
-        if (!fail.index) {
-          writeJson(res, 503, {
-            jsonrpc: "2.0",
-            id: null,
-            error: { code: -32001, message: "Remote unreachable and local fallback unavailable" },
-          });
-          return;
-        }
-        await handleLocalMcpRequest(fail.index, rawStr, req, res);
+      const fallbackIdx = fail.tripped
+        ? fail.index
+        : config.local.enabled
+          ? await ensureLocalIndex()
+          : null;
+      if (fallbackIdx) {
+        await handleLocalMcpRequest(fallbackIdx, rawStr, req, res);
         return;
       }
 
       writeJson(res, 503, {
         jsonrpc: "2.0",
-        id: null,
-        error: { code: -32001, message: "Remote upstream failure" },
+        id: extractJsonRpcId(rawStr),
+        error: {
+          code: -32001,
+          message: fail.tripped
+            ? "Remote unreachable and local fallback unavailable"
+            : "Remote upstream failure",
+        },
       });
       return;
     }
@@ -557,7 +624,7 @@ export async function startGatewayServer(
     if (!idx) {
       writeJson(res, 503, {
         jsonrpc: "2.0",
-        id: null,
+        id: extractJsonRpcId(rawStr),
         error: { code: -32001, message: "Local fallback index unavailable" },
       });
       return;
@@ -601,9 +668,11 @@ export async function startGatewayServer(
   const close = async (): Promise<void> => {
     closed = true;
     stopRecoveryProbe();
-    await new Promise<void>((resolve, reject) => {
+    const closePromise = new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
+    server.closeIdleConnections?.();
+    await closePromise;
     await closeLocalIndex();
   };
 

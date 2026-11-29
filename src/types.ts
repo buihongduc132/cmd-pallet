@@ -117,7 +117,7 @@ export interface IndexedCommandMeta {
   argumentHint?: string;
   family?: string;
   relPath: string;
-  format: "md";
+  format: "md" | "headerless";
   sha: string;
 }
 

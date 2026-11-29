@@ -70,6 +70,20 @@ export function expandHomePath(p: string): string {
   return p;
 }
 
+export function normalizeGatewayMcpUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const cleanPath = u.pathname.replace(/\/+$/, "");
+    u.pathname = cleanPath.endsWith("/mcp") ? cleanPath : `${cleanPath}/mcp`;
+    return u.toString();
+  } catch {
+    const clean = trimmed.replace(/\/+$/, "");
+    return clean.endsWith("/mcp") ? clean : `${clean}/mcp`;
+  }
+}
+
 function cloneDefaultConfig(): TwoLevelConfig {
   return {
     version: DEFAULT_TWO_LEVEL_CONFIG.version,

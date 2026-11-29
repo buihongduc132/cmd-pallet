@@ -209,4 +209,43 @@ describe("SQLite FTS5 Low-RAM Index", () => {
       }
     });
   });
+
+  it("preserves_headerless_format_across_build_and_open", async () => {
+    await withTempDir((dir) => {
+      const { repoDir, commands } = setupRepoFixtures(dir);
+      writeFileSync(
+        join(repoDir, "cmds/pi/cmd_sessions__cross_check.md"),
+        "$ARGUMENTS\n\n---\n\nThis is call `cross-check` (cross-check) workflow.\n",
+        "utf-8"
+      );
+      const withHeaderless: IndexedCommandMeta[] = [
+        ...commands,
+        {
+          name: "cmd_sessions__cross_check",
+          description: "This is call `cross-check` (cross-check) workflow.",
+          relPath: "cmds/pi/cmd_sessions__cross_check.md",
+          format: "headerless",
+          sha: "sha-hdr",
+        },
+      ];
+      const cacheDir = join(dir, "cache");
+      const dbPath = buildFtsIndex({
+        repoDir,
+        cacheDir,
+        sha: "sha-hdr",
+        commands: withHeaderless,
+      });
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+      try {
+        const found = idx.list().find((c) => c.name === "cmd_sessions__cross_check");
+        expect(found).toBeDefined();
+        expect(found!.format).toBe("headerless");
+        expect(found!.description).toBe("This is call `cross-check` (cross-check) workflow.");
+        const mdCmd = idx.list().find((c) => c.name === "spb-plan");
+        expect(mdCmd?.format).toBe("md");
+      } finally {
+        idx.close();
+      }
+    });
+  });
 });

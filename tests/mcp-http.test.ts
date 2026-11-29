@@ -5,6 +5,7 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { buildFtsIndex, FtsCommandIndex } from "../src/fts-index.ts";
 import { loadCommandsFromSparseDir, syncFromRemote } from "../src/git-sync.ts";
+import { hasFreshDistTree } from "../src/index-worker-client.ts";
 import { createMcpHandler, startRemoteHttpServer } from "../src/mcp-http.ts";
 import { withTempDir } from "./helpers.ts";
 
@@ -374,6 +375,182 @@ describe("Streamable HTTP MCP Server", () => {
       } finally {
         await remote.close();
       }
+    });
+  });
+
+  it("mcp_tool_errors_set_isError_true_while_valid_calls_omit_it", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const cacheDir = join(dir, "cache");
+      const remote = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+      });
+
+      const callRaw = async (name: string, args: Record<string, unknown>, id = 1) => {
+        const res = await fetch(`${remote.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as any;
+      };
+
+      try {
+        const badSub = await callRaw("cmd_palette", { subaction: "destroy" }, 10);
+        expect(badSub.result?.isError).toBe(true);
+        expect(badSub.result?.content[0].text).toContain("unknown subaction: destroy");
+
+        const emptySub = await callRaw("cmd_palette", { subaction: "" }, 11);
+        expect(emptySub.result?.isError).toBe(true);
+
+        const missingReadName = await callRaw("cmd_palette", { subaction: "read" }, 12);
+        expect(missingReadName.result?.isError).toBe(true);
+        expect(missingReadName.result?.content[0].text).toBe("Usage: /cmd read <name>");
+
+        const missingRunName = await callRaw("cmd_palette", { subaction: "run" }, 13);
+        expect(missingRunName.result?.isError).toBe(true);
+        expect(missingRunName.result?.content[0].text).toBe("Usage: /cmd run <name> [args]");
+
+        const missGet = await callRaw("cmd_get", { name: "does-not-exist" }, 14);
+        expect(missGet.result?.isError).toBe(true);
+        expect(missGet.result?.content[0].text).toContain("No command named does-not-exist");
+
+        const missPaletteRead = await callRaw("cmd_palette", { subaction: "read", name: "nope" }, 15);
+        expect(missPaletteRead.result?.isError).toBe(true);
+        expect(missPaletteRead.result?.content[0].text).toContain("No command named nope");
+
+        const missPaletteRun = await callRaw("cmd_palette", { subaction: "run", name: "nope" }, 16);
+        expect(missPaletteRun.result?.isError).toBe(true);
+        expect(missPaletteRun.result?.content[0].text).toContain("No command named nope");
+
+        const okGet = await callRaw("cmd_get", { name: "spb-plan" }, 17);
+        expect(okGet.result?.isError).not.toBe(true);
+        expect(okGet.result?.content[0].text).toContain("Plan for $ARGUMENTS");
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  it("outOfBandIndex_rebuilds_when_index_db_sha_mismatches_or_corrupt", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir, workDir } = createRemoteRepo(dir);
+      const cacheDir = join(dir, "cache");
+
+      // Seed cacheDir at shaA (4 commands)
+      const syncA = await syncFromRemote({ repoUrl: bareDir, branch: "main", cacheDir });
+      const cmdsA = loadCommandsFromSparseDir(syncA.repoDir, syncA.sha);
+      buildFtsIndex({ repoDir: syncA.repoDir, cacheDir, sha: syncA.sha, commands: cmdsA });
+      const shaA = syncA.sha;
+
+      // Advance remote to shaB (5 commands) and update repoDir to shaB, leaving stale index.db at shaA
+      writeFileSync(
+        join(workDir, "cmds/pi/extra-cmd.md"),
+        "---\ndescription: Extra command at shaB\n---\nExtra body.\n",
+        "utf-8"
+      );
+      git(workDir, ["add", "cmds/pi/extra-cmd.md"]);
+      git(workDir, ["commit", "--no-verify", "-m", "add extra-cmd"]);
+      git(workDir, ["push", "origin", "main"]);
+
+      // Sync repoDir only to shaB via a separate temp or direct sync, then overwrite index.db with stale shaA db
+      const staleCopy = join(dir, "stale-index.db");
+      const { copyFileSync } = await import("node:fs");
+      copyFileSync(join(cacheDir, "index.db"), staleCopy);
+      const syncB = await syncFromRemote({ repoUrl: bareDir, branch: "main", cacheDir });
+      expect(syncB.sha).not.toBe(shaA);
+      copyFileSync(staleCopy, join(cacheDir, "index.db"));
+
+      const remote1 = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+        outOfBandIndex: true,
+      });
+      try {
+        const health1 = (await (await fetch(`${remote1.url}/healthz`)).json()) as any;
+        expect(health1.status).toBe("ok");
+        expect(health1.sha).toBe(syncB.sha);
+        expect(health1.commandCount).toBe(5);
+      } finally {
+        await remote1.close();
+      }
+
+      // Now corrupt index.db while repoDir is already at syncB.sha (changed === false)
+      writeFileSync(join(cacheDir, "index.db"), "corrupt-sqlite-bytes", "utf-8");
+      const remote2 = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+        outOfBandIndex: true,
+      });
+      try {
+        const health2 = (await (await fetch(`${remote2.url}/healthz`)).json()) as any;
+        expect(health2.status).toBe("ok");
+        expect(health2.sha).toBe(syncB.sha);
+        expect(health2.commandCount).toBe(5);
+      } finally {
+        await remote2.close();
+      }
+    });
+  });
+
+  it("hasFreshDistTree_detects_missing_or_stale_nested_and_sibling_dist_files", async () => {
+    await withTempDir(async (dir) => {
+      const { utimesSync } = await import("node:fs");
+      const srcDir = join(dir, "src");
+      const distDir = join(dir, "dist");
+      mkdirSync(join(srcDir, "nested"), { recursive: true });
+      mkdirSync(join(distDir, "nested"), { recursive: true });
+
+      const baseSec = Math.floor(Date.now() / 1000) - 60;
+      const srcA = join(srcDir, "cli.ts");
+      const srcB = join(srcDir, "nested", "helper.ts");
+      const srcDts = join(srcDir, "types.d.ts");
+      const distA = join(distDir, "cli.js");
+      const distB = join(distDir, "nested", "helper.js");
+
+      writeFileSync(srcA, "export const a = 1;\n", "utf-8");
+      writeFileSync(srcB, "export const b = 2;\n", "utf-8");
+      writeFileSync(srcDts, "export type T = string;\n", "utf-8");
+      writeFileSync(distA, "export const a = 1;\n", "utf-8");
+      writeFileSync(distB, "export const b = 2;\n", "utf-8");
+
+      utimesSync(srcA, baseSec, baseSec);
+      utimesSync(srcB, baseSec, baseSec);
+      utimesSync(distA, baseSec + 10, baseSec + 10);
+      utimesSync(distB, baseSec + 10, baseSec + 10);
+
+      expect(hasFreshDistTree(srcDir, distDir)).toBe(true);
+
+      // Make nested src file newer than its dist file -> must return false
+      utimesSync(srcB, baseSec + 20, baseSec + 20);
+      expect(hasFreshDistTree(srcDir, distDir)).toBe(false);
+
+      // Restore nested dist freshness, then delete distB -> must return false
+      utimesSync(distB, baseSec + 30, baseSec + 30);
+      expect(hasFreshDistTree(srcDir, distDir)).toBe(true);
+
+      const { rmSync } = await import("node:fs");
+      rmSync(distB);
+      expect(hasFreshDistTree(srcDir, distDir)).toBe(false);
     });
   });
 });

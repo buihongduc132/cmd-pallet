@@ -1,10 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
-import { DEFAULT_TWO_LEVEL_CONFIG, loadTwoLevelConfig } from "../src/config.ts";
+import {
+  DEFAULT_TWO_LEVEL_CONFIG,
+  loadTwoLevelConfig,
+  normalizeGatewayMcpUrl,
+} from "../src/config.ts";
 import { startGatewayServer } from "../src/gateway.ts";
 import { runStdioBridge } from "../src/stdio-bridge.ts";
 import { startRemoteHttpServer } from "../src/mcp-http.ts";
@@ -205,11 +209,11 @@ describe("2-Level Config, Failover Gateway & Stdio Bridge", () => {
       });
 
       try {
-        // Flip remote to 503
+        // Flip remote to 503 — BOTH request 1 and request 2 must return 200 with matching id
         remoteHealthy = false;
-        let lastRes: Response | null = null;
+        const responses: Array<{ status: number; json: any }> = [];
         for (let i = 0; i < 2; i++) {
-          lastRes = await fetch(`${gw.url}/mcp`, {
+          const r = await fetch(`${gw.url}/mcp`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
@@ -219,10 +223,15 @@ describe("2-Level Config, Failover Gateway & Stdio Bridge", () => {
               params: { name: "cmd_get", arguments: { name: "spb-plan" } },
             }),
           });
+          responses.push({ status: r.status, json: (await r.json()) as any });
         }
-        expect(lastRes!.status).toBe(200);
-        const fallbackJson = (await lastRes!.json()) as any;
-        expect(fallbackJson.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+        expect(responses[0].status).toBe(200);
+        expect(responses[0].json.id).toBe(1);
+        expect(responses[0].json.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+
+        expect(responses[1].status).toBe(200);
+        expect(responses[1].json.id).toBe(2);
+        expect(responses[1].json.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
 
         const hLocal = (await (await fetch(`${gw.url}/healthz`)).json()) as any;
         expect(hLocal.activeLevel).toBe("local");
@@ -363,6 +372,449 @@ describe("2-Level Config, Failover Gateway & Stdio Bridge", () => {
       } finally {
         await gw.close();
         await remote.close();
+      }
+    });
+  });
+
+  it("gateway_single_transient_failure_serves_local_without_flipping_sticky_level", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const localCache = join(dir, "local-cache");
+      let remoteHealthy = false;
+
+      const mockRemote = createServer((req, res) => {
+        if (!remoteHealthy) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "transient outage" }));
+          return;
+        }
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              mode: "remote",
+              activeLevel: "remote",
+              sha: "remote-sha",
+              commandCount: 1,
+              rssBytes: process.memoryUsage().rss,
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 8,
+            result: { content: [{ type: "text", text: "remote-spb-plan" }] },
+          })
+        );
+      });
+      await new Promise<void>((resolve) => mockRemote.listen(0, "127.0.0.1", () => resolve()));
+      const rAddr = mockRemote.address();
+      if (!rAddr || typeof rAddr === "string") throw new Error("bad addr");
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 500,
+          failureThreshold: 2,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: localCache,
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        // Request 1 fails transiently -> served immediately via L2 local fallback with id 7
+        const res1 = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 7,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+        });
+        expect(res1.status).toBe(200);
+        const j1 = (await res1.json()) as any;
+        expect(j1.id).toBe(7);
+        expect(j1.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+
+        // Restore remote before threshold (2) was reached; request 2 must hit remote directly
+        remoteHealthy = true;
+        const res2 = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 8,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+        });
+        expect(res2.status).toBe(200);
+        const j2 = (await res2.json()) as any;
+        expect(j2.id).toBe(8);
+        expect(j2.result.content[0].text).toBe("remote-spb-plan");
+
+        const health = (await (await fetch(`${gw.url}/healthz`)).json()) as any;
+        expect(health.activeLevel).toBe("remote");
+      } finally {
+        await gw.close();
+        await new Promise<void>((resolve) => mockRemote.close(() => resolve()));
+      }
+    });
+  });
+
+  it("gateway_503_preserves_jsonrpc_id_when_local_disabled_or_corrupt_index", async () => {
+    await withTempDir(async (dir) => {
+      const deadServer = createServer((_, res) => {
+        res.writeHead(503);
+        res.end();
+      });
+      await new Promise<void>((resolve) => deadServer.listen(0, "127.0.0.1", () => resolve()));
+      const addr = deadServer.address();
+      if (!addr || typeof addr === "string") throw new Error("bad addr");
+
+      // Case A: local.enabled = false
+      const gwDisabled = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${addr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 300,
+          failureThreshold: 2,
+          recoveryProbeIntervalMs: 60000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          enabled: false,
+          cacheDir: join(dir, "disabled-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        for (const reqId of [1, 0, "abc-id"]) {
+          const res = await fetch(`${gwDisabled.url}/mcp`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqId,
+              method: "tools/list",
+              params: {},
+            }),
+          });
+          expect(res.status).toBe(503);
+          const json = (await res.json()) as any;
+          expect(json.id).toBe(reqId);
+          expect(json.error.code).toBe(-32001);
+        }
+      } finally {
+        await gwDisabled.close();
+      }
+
+      // Case B: corrupt index.db + unreachable repoUrl -> must return 503 (NOT 500) with preserved id
+      const corruptCache = join(dir, "corrupt-cache");
+      mkdirSync(corruptCache, { recursive: true });
+      writeFileSync(join(corruptCache, "index.db"), "not-a-sqlite-db", "utf-8");
+
+      const gwCorrupt = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${addr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 300,
+          failureThreshold: 1,
+          recoveryProbeIntervalMs: 60000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          enabled: true,
+          repoUrl: join(dir, "nonexistent-repo.git"),
+          cacheDir: corruptCache,
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const res = await fetch(`${gwCorrupt.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 9,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+        });
+        expect(res.status).toBe(503);
+        const json = (await res.json()) as any;
+        expect(json.id).toBe(9);
+        expect(json.error.code).toBe(-32001);
+
+        const health = await fetch(`${gwCorrupt.url}/healthz`);
+        expect(health.status).toBe(503);
+      } finally {
+        await gwCorrupt.close();
+        await new Promise<void>((resolve) => deadServer.close(() => resolve()));
+      }
+    });
+  });
+
+  it("stdio_bridge_zero_drop_on_first_request_after_remote_dies", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const remote = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir: join(dir, "remote-cache"),
+        syncIntervalSeconds: 0,
+      });
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.remote,
+          url: `${remote.url}/mcp`,
+          failureThreshold: 2,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const responses: any[] = [];
+        let buf = "";
+        stdout.on("data", (chunk) => {
+          buf += chunk.toString("utf-8");
+          const parts = buf.split("\n");
+          buf = parts.pop() ?? "";
+          for (const p of parts) {
+            if (p.trim()) responses.push(JSON.parse(p));
+          }
+        });
+
+        const bridgePromise = runStdioBridge({
+          gatewayUrl: `${gw.url}/mcp`,
+          stdin,
+          stdout,
+        });
+
+        // 1. Initialize while remote is healthy
+        stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+        while (responses.length < 1) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(responses[0].id).toBe(1);
+
+        // 2. Kill remote before next tools/call
+        await remote.close();
+
+        // 3. First tools/call after remote dies must succeed immediately with id: 4
+        stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }) + "\n"
+        );
+        stdin.end();
+        await bridgePromise;
+
+        expect(responses).toHaveLength(2);
+        expect(responses[1].id).toBe(4);
+        expect(responses[1].result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+      } finally {
+        await gw.close();
+      }
+    });
+  });
+
+  it("stdio_bridge_honors_CMD_PALLET_GATEWAY_URL_without_mcp_suffix", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const remote = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir: join(dir, "remote-cache"),
+        syncIntervalSeconds: 0,
+      });
+
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.remote,
+          url: `${remote.url}/mcp`,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        let outText = "";
+        stdout.on("data", (chunk) => {
+          outText += chunk.toString("utf-8");
+        });
+
+        const bridgePromise = runStdioBridge({
+          env: { CMD_PALLET_GATEWAY_URL: gw.url },
+          stdin,
+          stdout,
+        } as any);
+
+        stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 21, method: "ping", params: {} }) + "\n");
+        stdin.end();
+        await bridgePromise;
+
+        const parsed = JSON.parse(outText.trim());
+        expect(parsed.id).toBe(21);
+        expect(parsed.result).toEqual({});
+      } finally {
+        await gw.close();
+        await remote.close();
+      }
+    });
+  });
+
+  it("normalizeGatewayMcpUrl_and_gateway_local_isError_and_413_contract", async () => {
+    expect(normalizeGatewayMcpUrl("http://127.0.0.1:8767")).toBe("http://127.0.0.1:8767/mcp");
+    expect(normalizeGatewayMcpUrl("http://127.0.0.1:8767/")).toBe("http://127.0.0.1:8767/mcp");
+    expect(normalizeGatewayMcpUrl("http://127.0.0.1:8767/mcp")).toBe("http://127.0.0.1:8767/mcp");
+    expect(normalizeGatewayMcpUrl("http://127.0.0.1:8767/mcp/")).toBe("http://127.0.0.1:8767/mcp");
+
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.remote,
+          enabled: false,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const missRes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 31,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "missing-cmd" } },
+          }),
+        });
+        expect(missRes.status).toBe(200);
+        const missJson = (await missRes.json()) as any;
+        expect(missJson.id).toBe(31);
+        expect(missJson.result?.isError).toBe(true);
+        expect(missJson.result?.content[0].text).toContain("No command named missing-cmd");
+
+        const bigPayload = "y".repeat(1048576 + 128);
+        const bigRes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: bigPayload,
+        });
+        expect(bigRes.status).toBe(413);
+      } finally {
+        await gw.close();
+      }
+    });
+  });
+
+  it("cli_bridge_verb_precedence_url_over_CMD_PALLET_GATEWAY_URL", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: { ...DEFAULT_TWO_LEVEL_CONFIG.remote, enabled: false },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const binPath = resolve(process.cwd(), "bin/cmd-pallet.js");
+        const pingPayload = JSON.stringify({ jsonrpc: "2.0", id: 41, method: "ping", params: {} }) + "\n";
+
+        const runBridgeCli = (args: string[], extraEnv: Record<string, string>) =>
+          new Promise<string>((resolveOut, rejectOut) => {
+            const child = spawn(process.execPath, [binPath, ...args], {
+              env: { ...process.env, ...extraEnv },
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            let out = "";
+            let err = "";
+            child.stdout.on("data", (d) => {
+              out += d.toString("utf-8");
+            });
+            child.stderr.on("data", (d) => {
+              err += d.toString("utf-8");
+            });
+            child.on("error", rejectOut);
+            child.on("close", (code) => {
+              if (code !== 0) {
+                rejectOut(new Error(`bridge exited ${code}: ${err}`));
+              } else {
+                resolveOut(out);
+              }
+            });
+            child.stdin.end(pingPayload);
+          });
+
+        // 1. CMD_PALLET_GATEWAY_URL without /mcp suffix works via CLI `bridge`
+        const out1 = await runBridgeCli(["bridge"], { CMD_PALLET_GATEWAY_URL: gw.url });
+        expect(JSON.parse(out1.trim()).id).toBe(41);
+        expect(JSON.parse(out1.trim()).result).toEqual({});
+
+        // 2. --url overrides CMD_PALLET_GATEWAY_URL
+        const out2 = await runBridgeCli(["bridge", "--url", gw.url], {
+          CMD_PALLET_GATEWAY_URL: "http://127.0.0.1:1",
+        });
+        expect(JSON.parse(out2.trim()).id).toBe(41);
+        expect(JSON.parse(out2.trim()).result).toEqual({});
+      } finally {
+        await gw.close();
       }
     });
   });

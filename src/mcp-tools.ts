@@ -97,28 +97,34 @@ function toExternalCommand(
   };
 }
 
-function readCmdText(index: FtsCommandIndex, rawName: unknown): string {
-  const clean = String(rawName || "").replace(/^\//, "").trim();
+function readCmdText(index: FtsCommandIndex, rawName: unknown): ToolCallOutcome {
+  const clean = String(rawName || "").replace(/^\/+/, "").trim();
+  if (!clean) {
+    return { kind: "ok", text: "No command named ", isError: true };
+  }
   const cmd = index.get(clean);
-  if (!cmd) return `No command named ${clean}`;
-  return formatRead(toExternalCommand(cmd));
+  if (!cmd) return { kind: "ok", text: `No command named ${clean}`, isError: true };
+  return { kind: "ok", text: formatRead(toExternalCommand(cmd)) };
 }
 
 function runCmdText(
   index: FtsCommandIndex,
   rawName: unknown,
   rawArgs: unknown
-): string {
-  const clean = String(rawName || "").replace(/^\//, "").trim();
+): ToolCallOutcome {
+  const clean = String(rawName || "").replace(/^\/+/, "").trim();
+  if (!clean) {
+    return { kind: "ok", text: "No command named ", isError: true };
+  }
   const cmd = index.get(clean);
-  if (!cmd) return `No command named ${clean}`;
+  if (!cmd) return { kind: "ok", text: `No command named ${clean}`, isError: true };
   const extra = String(rawArgs ?? "");
   const { invocation, output } = runCmd(toExternalCommand(cmd), extra);
-  return `Invoked: ${invocation}\n\n# ${cmd.name}\n\n${output}`;
+  return { kind: "ok", text: `Invoked: ${invocation}\n\n# ${cmd.name}\n\n${output}` };
 }
 
 export type ToolCallOutcome =
-  | { kind: "ok"; text: string }
+  | { kind: "ok"; text: string; isError?: boolean }
   | { kind: "unknown_tool"; name: string };
 
 export function executeMcpTool(
@@ -127,7 +133,7 @@ export function executeMcpTool(
   args: Record<string, unknown> = {}
 ): ToolCallOutcome {
   if (toolName === "cmd_palette") {
-    const sub = String(args.subaction || "help");
+    const sub = args.subaction === undefined ? "help" : String(args.subaction);
     if (sub === "help") {
       return { kind: "ok", text: helpText() };
     }
@@ -137,14 +143,18 @@ export function executeMcpTool(
       return { kind: "ok", text: listText(hits) || "No commands found." };
     }
     if (sub === "read") {
-      if (!args.name) return { kind: "ok", text: "Usage: /cmd read <name>" };
-      return { kind: "ok", text: readCmdText(index, args.name) };
+      if (typeof args.name !== "string" || !args.name.trim()) {
+        return { kind: "ok", text: "Usage: /cmd read <name>", isError: true };
+      }
+      return readCmdText(index, args.name);
     }
     if (sub === "run") {
-      if (!args.name) return { kind: "ok", text: "Usage: /cmd run <name> [args]" };
-      return { kind: "ok", text: runCmdText(index, args.name, args.args) };
+      if (typeof args.name !== "string" || !args.name.trim()) {
+        return { kind: "ok", text: "Usage: /cmd run <name> [args]", isError: true };
+      }
+      return runCmdText(index, args.name, args.args);
     }
-    return { kind: "ok", text: `unknown subaction: ${sub}\n\n${helpText()}` };
+    return { kind: "ok", text: `unknown subaction: ${sub}\n\n${helpText()}`, isError: true };
   }
 
   if (toolName === "cmd_list") {
@@ -160,7 +170,7 @@ export function executeMcpTool(
   }
 
   if (toolName === "cmd_get") {
-    return { kind: "ok", text: readCmdText(index, args.name) };
+    return readCmdText(index, args.name);
   }
 
   return { kind: "unknown_tool", name: toolName };

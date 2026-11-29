@@ -213,7 +213,7 @@ export class FtsCommandIndex {
       argumentHint: r.argument_hint || undefined,
       family: r.family || undefined,
       relPath: r.rel_path,
-      format: "md",
+      format: r.format === "headerless" ? "headerless" : "md",
       sha: r.sha,
     }));
 

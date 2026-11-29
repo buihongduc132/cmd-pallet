@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   syncFromRemote,
   loadCommandsFromSparseDir,
+  parseCommandMarkdown,
   readCommandBody,
 } from "../src/git-sync.ts";
 import { withTempDir } from "./helpers.ts";
@@ -193,6 +194,75 @@ describe("Sparse-Git Remote Sync Engine", () => {
 
       const body = readCommandBody(res.repoDir, "cmds/pi/spb-plan.md");
       expect(body).toContain("Plan body.");
+    });
+  });
+
+  it("parseCommandMarkdown_handles_headerless_hr_and_sets_format", () => {
+    const crossCheck = parseCommandMarkdown(
+      "$ARGUMENTS\n\n---\n\nThis is call `cross-check` (cross-check) workflow.\n",
+      "cmd_sessions__cross_check"
+    );
+    expect(crossCheck.format).toBe("headerless");
+    expect(crossCheck.description).toBe("This is call `cross-check` (cross-check) workflow.");
+
+    const pureHr = parseCommandMarkdown("$ARGUMENTS\n\n---\n***\n___\n", "pure-hr");
+    expect(pureHr.format).toBe("headerless");
+    expect(pureHr.description).toBe("cli-agent-cmd: pure-hr");
+
+    const withFm = parseCommandMarkdown(
+      "---\ndescription: Frontmatter command\n---\n\nBody.\n",
+      "with-fm"
+    );
+    expect(withFm.format).toBe("md");
+    expect(withFm.description).toBe("Frontmatter command");
+  });
+
+  it("syncFromRemote_recovers_from_partial_corrupt_git_dir", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir, initialSha } = createFixtureBareRepo(dir);
+      const cacheDir = join(dir, "cache");
+      const partialGitDir = join(cacheDir, "repo", ".git");
+      mkdirSync(partialGitDir, { recursive: true });
+      writeFileSync(join(cacheDir, "repo", "junk.txt"), "partial", "utf-8");
+
+      const res = await syncFromRemote({
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+      });
+      expect(res.changed).toBe(true);
+      expect(res.stale).toBe(false);
+      expect(res.sha).toBe(initialSha);
+      expect(existsSync(join(res.repoDir, "junk.txt"))).toBe(false);
+    });
+  });
+
+  it("syncFromRemote_uses_no_local_shallow_clone_avoiding_full_object_copy", async () => {
+    await withTempDir(async (dir) => {
+      const { workDir } = createFixtureBareRepo(dir);
+      // Add an unrelated commit with a large binary/text blob in history
+      writeFileSync(join(workDir, "unrelated-dir/blob.txt"), "Z".repeat(512 * 1024), "utf-8");
+      git(workDir, ["add", "unrelated-dir/blob.txt"]);
+      git(workDir, ["commit", "--no-verify", "-m", "large unrelated commit"]);
+
+      writeFileSync(
+        join(workDir, "cmds/pi/latest.md"),
+        "---\ndescription: Latest cmd\n---\nLatest.\n",
+        "utf-8"
+      );
+      git(workDir, ["add", "cmds/pi/latest.md"]);
+      git(workDir, ["commit", "--no-verify", "-m", "latest commit"]);
+
+      const cacheDir = join(dir, "cache");
+      const res = await syncFromRemote({
+        repoUrl: workDir,
+        branch: "main",
+        cacheDir,
+      });
+      expect(res.changed).toBe(true);
+      // With --no-local + --depth=1, shallow file exists in cloned .git
+      expect(existsSync(join(res.repoDir, ".git", "shallow"))).toBe(true);
+      expect(existsSync(join(res.repoDir, "unrelated-dir"))).toBe(false);
     });
   });
 });

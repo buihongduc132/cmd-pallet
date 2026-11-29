@@ -6,16 +6,22 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(__dirname, "../src");
+const distDir = resolve(__dirname, "../dist");
 const cliTs = resolve(srcDir, "cli.ts");
-const distCli = resolve(__dirname, "../dist/cli.js");
+const distCli = resolve(distDir, "cli.js");
 
-function hasFreshDist() {
+function hasFreshDist(dir = srcDir, relBase = "") {
   if (!existsSync(distCli)) return false;
   try {
-    const distMtime = statSync(distCli).mtimeMs;
-    for (const entry of readdirSync(srcDir)) {
-      if (entry.endsWith(".ts") && statSync(join(srcDir, entry)).mtimeMs > distMtime) {
-        return false;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      const fullSrc = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!hasFreshDist(fullSrc, rel)) return false;
+      } else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) {
+        const distFile = join(distDir, rel.replace(/\.ts$/, ".js"));
+        if (!existsSync(distFile)) return false;
+        if (statSync(fullSrc).mtimeMs > statSync(distFile).mtimeMs) return false;
       }
     }
     return true;

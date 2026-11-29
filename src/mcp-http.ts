@@ -2,24 +2,18 @@
  * cmd-pallet — Streamable HTTP MCP server (/mcp + /healthz)
  */
 
-import { execFile } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from "node:http";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { join } from "node:path";
 import { buildFtsIndex, FtsCommandIndex } from "./fts-index.ts";
 import { loadCommandsFromSparseDir, syncFromRemote } from "./git-sync.ts";
+import { runOutOfBandIndexWorker } from "./index-worker-client.ts";
 import { executeMcpTool, MCP_TOOLS } from "./mcp-tools.ts";
-import type { GitSyncResult } from "./types.ts";
-
-const execFileAsync = promisify(execFile);
-const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export const MAX_MCP_BODY_BYTES = 1048576; // 1 MiB
 
@@ -106,29 +100,32 @@ function readBoundedBody(
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    let oversized = false;
+    let settled = false;
 
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        oversized = true;
+        settled = true;
         chunks.length = 0;
+        req.pause();
+        resolve({ oversized: true, raw: "" });
         return;
       }
-      if (!oversized) {
-        chunks.push(chunk);
-      }
+      chunks.push(chunk);
     });
 
     req.on("end", () => {
-      if (oversized) {
-        resolve({ oversized: true, raw: "" });
-      } else {
-        resolve({ oversized: false, raw: Buffer.concat(chunks).toString("utf-8") });
-      }
+      if (settled) return;
+      settled = true;
+      resolve({ oversized: false, raw: Buffer.concat(chunks).toString("utf-8") });
     });
 
-    req.on("error", (err) => reject(err));
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -169,6 +166,9 @@ export function createMcpHandler(
     }
 
     if (bodyResult.oversized) {
+      res.once("finish", () => {
+        if (!req.destroyed) req.destroy();
+      });
       writeJson(
         res,
         413,
@@ -284,6 +284,7 @@ export function createMcpHandler(
         id,
         result: {
           content: [{ type: "text", text: outcome.text }],
+          ...(outcome.isError ? { isError: true } : {}),
         },
       });
       return;
@@ -307,39 +308,15 @@ export async function startRemoteHttpServer(
   let lastStale = false;
   let lastError: string | undefined;
 
-  const runOutOfBandWorker = async (): Promise<GitSyncResult> => {
-    const distWorker = resolve(__dirname, "../dist/index-worker.js");
-    const srcWorker = resolve(__dirname, "../src/index-worker.ts");
-    const useDist =
-      existsSync(distWorker) &&
-      (!existsSync(srcWorker) ||
-        statSync(distWorker).mtimeMs >= statSync(srcWorker).mtimeMs);
-    const payload = JSON.stringify({
-      repoUrl: opts.repoUrl,
-      branch: opts.branch || "main",
-      cacheDir: opts.cacheDir,
-      sparsePaths: opts.sparsePaths,
-      timeoutMs: opts.syncTimeoutMs,
-    });
-    const nodeArgs = useDist
-      ? [distWorker, payload]
-      : [
-          "--experimental-strip-types",
-          "--no-warnings=ExperimentalWarning",
-          srcWorker,
-          payload,
-        ];
-    const { stdout } = await execFileAsync(process.execPath, nodeArgs, {
-      timeout: (opts.syncTimeoutMs ?? 30_000) + 15_000,
-      maxBuffer: 2 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    });
-    return JSON.parse(stdout.trim()) as GitSyncResult;
-  };
-
   const runSync = async (): Promise<void> => {
     if (opts.outOfBandIndex) {
-      const syncRes = await runOutOfBandWorker();
+      const syncRes = await runOutOfBandIndexWorker({
+        repoUrl: opts.repoUrl,
+        branch: opts.branch || "main",
+        cacheDir: opts.cacheDir,
+        sparsePaths: opts.sparsePaths,
+        timeoutMs: opts.syncTimeoutMs,
+      });
       lastStale = syncRes.stale;
       lastError = syncRes.error;
       const indexDbPath = join(opts.cacheDir, "index.db");
@@ -496,9 +473,11 @@ export async function startRemoteHttpServer(
         // ignore pending sync error during shutdown
       }
     }
-    await new Promise<void>((resolve, reject) => {
+    const closePromise = new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
+    server.closeIdleConnections?.();
+    await closePromise;
     if (currentIndex) {
       currentIndex.close();
       currentIndex = null;

@@ -77,25 +77,32 @@ export async function ensureSparseCheckout(opts: GitSyncOptions): Promise<void> 
       : [...DEFAULT_SPARSE_PATHS];
   const repoDir = join(opts.cacheDir, "repo");
 
-  if (!existsSync(join(repoDir, ".git"))) {
+  const localHead = await readLocalHead(repoDir);
+  if (!localHead) {
     if (existsSync(repoDir)) {
       rmSync(repoDir, { recursive: true, force: true });
     }
     mkdirSync(opts.cacheDir, { recursive: true });
-    await runGit(
-      [
-        "clone",
-        "--filter=blob:none",
-        "--depth=1",
-        "--sparse",
-        "--branch",
-        branch,
-        opts.repoUrl,
-        repoDir,
-      ],
-      undefined,
-      timeoutMs
-    );
+    try {
+      await runGit(
+        [
+          "clone",
+          "--no-local",
+          "--filter=blob:none",
+          "--depth=1",
+          "--sparse",
+          "--branch",
+          branch,
+          opts.repoUrl,
+          repoDir,
+        ],
+        undefined,
+        timeoutMs
+      );
+    } catch (err) {
+      rmSync(repoDir, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   await runGit(
@@ -196,6 +203,7 @@ export interface ParsedCommandMarkdown {
   description: string;
   argumentHint?: string;
   family?: string;
+  format: "md" | "headerless";
   body: string;
 }
 
@@ -215,6 +223,7 @@ export function parseCommandMarkdown(
   fallbackName: string
 ): ParsedCommandMarkdown {
   const match = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n([\s\S]*))?$/);
+  const format: "md" | "headerless" = match ? "md" : "headerless";
   let fm: Record<string, string> = {};
   let body = raw;
 
@@ -235,8 +244,15 @@ export function parseCommandMarkdown(
     const firstLine = body
       .split(/\r?\n/)
       .map((ln) => ln.trim())
-      .find((ln) => ln.length > 0 && ln !== "$ARGUMENTS");
-    description = firstLine ? firstLine.slice(0, 300) : fallbackName;
+      .find(
+        (ln) =>
+          ln.length > 0 &&
+          ln !== "$ARGUMENTS" &&
+          !/^(?:[-*_]\s*){3,}$/.test(ln)
+      );
+    description = firstLine
+      ? firstLine.slice(0, 300)
+      : `cli-agent-cmd: ${fallbackName}`;
   }
 
   const argumentHint = fm["argument-hint"] || fm.argumenthint || undefined;
@@ -247,6 +263,7 @@ export function parseCommandMarkdown(
     description,
     argumentHint,
     family,
+    format,
     body,
   };
 }
@@ -292,7 +309,7 @@ function scanMarkdownDir(
       argumentHint: parsed.argumentHint,
       family: parsed.family || defaultFamily || inferFamily(cmdName),
       relPath: `${relPrefix}/${entry}`,
-      format: "md",
+      format: parsed.format,
       sha,
     });
   }

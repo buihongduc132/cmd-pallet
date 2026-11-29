@@ -4,7 +4,7 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { buildFtsIndex } from "./fts-index.ts";
+import { buildFtsIndex, FtsCommandIndex } from "./fts-index.ts";
 import { loadCommandsFromSparseDir, syncFromRemote } from "./git-sync.ts";
 import type { GitSyncOptions } from "./types.ts";
 
@@ -18,7 +18,22 @@ const opts = JSON.parse(raw) as GitSyncOptions;
 const syncRes = await syncFromRemote(opts);
 const indexDbPath = join(opts.cacheDir, "index.db");
 
-if (syncRes.changed || !existsSync(indexDbPath)) {
+let needsBuild = syncRes.changed || !existsSync(indexDbPath);
+if (!needsBuild) {
+  let existing: FtsCommandIndex | null = null;
+  try {
+    existing = FtsCommandIndex.open(indexDbPath, syncRes.repoDir);
+    if (existing.sha() !== syncRes.sha) {
+      needsBuild = true;
+    }
+  } catch {
+    needsBuild = true;
+  } finally {
+    existing?.close();
+  }
+}
+
+if (needsBuild) {
   const commands = loadCommandsFromSparseDir(syncRes.repoDir, syncRes.sha);
   buildFtsIndex({
     repoDir: syncRes.repoDir,
