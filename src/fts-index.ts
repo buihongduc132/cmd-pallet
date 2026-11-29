@@ -51,7 +51,7 @@ export function buildFtsIndex(opts: BuildFtsIndexOptions): string {
   const writer = new DatabaseSync(tempPath);
   let closed = false;
   try {
-    writer.exec("PRAGMA journal_mode = DELETE;");
+    writer.exec("PRAGMA journal_mode = DELETE; PRAGMA cache_size = -512;");
     writer.exec(`
       CREATE TABLE index_meta (
         key TEXT PRIMARY KEY,

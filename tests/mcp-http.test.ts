@@ -352,4 +352,28 @@ describe("Streamable HTTP MCP Server", () => {
       }
     });
   });
+
+  it("outOfBandIndex_worker_syncs_and_opens_index", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const cacheDir = join(dir, "cache");
+      const remote = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+        outOfBandIndex: true,
+      });
+
+      try {
+        const health = (await (await fetch(`${remote.url}/healthz`)).json()) as any;
+        expect(health.status).toBe("ok");
+        expect(health.commandCount).toBe(4);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });

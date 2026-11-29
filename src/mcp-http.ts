@@ -2,17 +2,24 @@
  * cmd-pallet — Streamable HTTP MCP server (/mcp + /healthz)
  */
 
-import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from "node:http";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { buildFtsIndex, FtsCommandIndex } from "./fts-index.ts";
 import { loadCommandsFromSparseDir, syncFromRemote } from "./git-sync.ts";
 import { executeMcpTool, MCP_TOOLS } from "./mcp-tools.ts";
+import type { GitSyncResult } from "./types.ts";
+
+const execFileAsync = promisify(execFile);
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export const MAX_MCP_BODY_BYTES = 1048576; // 1 MiB
 
@@ -42,6 +49,7 @@ export interface RemoteServerOptions {
   sparsePaths?: string[];
   syncIntervalSeconds?: number;
   syncTimeoutMs?: number;
+  outOfBandIndex?: boolean;
 }
 
 export interface RemoteServerHandle {
@@ -299,7 +307,54 @@ export async function startRemoteHttpServer(
   let lastStale = false;
   let lastError: string | undefined;
 
+  const runOutOfBandWorker = async (): Promise<GitSyncResult> => {
+    const distWorker = resolve(__dirname, "../dist/index-worker.js");
+    const srcWorker = resolve(__dirname, "../src/index-worker.ts");
+    const useDist =
+      existsSync(distWorker) &&
+      (!existsSync(srcWorker) ||
+        statSync(distWorker).mtimeMs >= statSync(srcWorker).mtimeMs);
+    const payload = JSON.stringify({
+      repoUrl: opts.repoUrl,
+      branch: opts.branch || "main",
+      cacheDir: opts.cacheDir,
+      sparsePaths: opts.sparsePaths,
+      timeoutMs: opts.syncTimeoutMs,
+    });
+    const nodeArgs = useDist
+      ? [distWorker, payload]
+      : [
+          "--experimental-strip-types",
+          "--no-warnings=ExperimentalWarning",
+          srcWorker,
+          payload,
+        ];
+    const { stdout } = await execFileAsync(process.execPath, nodeArgs, {
+      timeout: (opts.syncTimeoutMs ?? 30_000) + 15_000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+    return JSON.parse(stdout.trim()) as GitSyncResult;
+  };
+
   const runSync = async (): Promise<void> => {
+    if (opts.outOfBandIndex) {
+      const syncRes = await runOutOfBandWorker();
+      lastStale = syncRes.stale;
+      lastError = syncRes.error;
+      const indexDbPath = join(opts.cacheDir, "index.db");
+      const needsOpen =
+        !currentIndex ||
+        syncRes.changed ||
+        currentIndex.sha() !== syncRes.sha;
+      if (!needsOpen) return;
+      const nextIndex = FtsCommandIndex.open(indexDbPath, syncRes.repoDir);
+      const oldIndex = currentIndex;
+      currentIndex = nextIndex;
+      if (oldIndex) oldIndex.close();
+      return;
+    }
+
     const syncRes = await syncFromRemote({
       repoUrl: opts.repoUrl,
       branch: opts.branch || "main",

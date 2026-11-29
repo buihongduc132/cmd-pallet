@@ -11,10 +11,10 @@ import {
 } from "node:http";
 import { join } from "node:path";
 import { expandHomePath, type TwoLevelConfig } from "./config.ts";
-import { buildFtsIndex, FtsCommandIndex } from "./fts-index.ts";
-import { loadCommandsFromSparseDir, syncFromRemote } from "./git-sync.ts";
-import { MAX_MCP_BODY_BYTES, type HealthStatus } from "./mcp-http.ts";
-import { executeMcpTool, MCP_TOOLS } from "./mcp-tools.ts";
+import type { FtsCommandIndex } from "./fts-index.ts";
+import type { HealthStatus } from "./mcp-http.ts";
+
+const MAX_MCP_BODY_BYTES = 1048576; // 1 MiB
 
 export interface GatewayServerHandle {
   server: Server;
@@ -87,12 +87,12 @@ function readRawBody(
   });
 }
 
-function handleLocalMcpRequest(
+async function handleLocalMcpRequest(
   index: FtsCommandIndex | null,
   rawStr: string,
   req: IncomingMessage,
   res: ServerResponse
-): void {
+): Promise<void> {
   let rpc: any;
   try {
     rpc = JSON.parse(rawStr);
@@ -154,6 +154,7 @@ function handleLocalMcpRequest(
   }
 
   if (method === "tools/list") {
+    const { MCP_TOOLS } = await import("./mcp-tools.ts");
     writeMcpPayload(req, res, 200, {
       jsonrpc: "2.0",
       id,
@@ -171,6 +172,7 @@ function handleLocalMcpRequest(
       });
       return;
     }
+    const { executeMcpTool } = await import("./mcp-tools.ts");
     const toolName = String(params.name || "");
     const toolArgs =
       params.arguments && typeof params.arguments === "object"
@@ -251,7 +253,9 @@ export async function startGatewayServer(
       localInitPromise = (async () => {
         const indexDbPath = join(cacheDir, "index.db");
         const repoDir = join(cacheDir, "repo");
+        const { FtsCommandIndex, buildFtsIndex } = await import("./fts-index.ts");
         try {
+          const { loadCommandsFromSparseDir, syncFromRemote } = await import("./git-sync.ts");
           const syncRes = await syncFromRemote({
             repoUrl: config.local.repoUrl,
             branch: config.local.branch || "main",
@@ -537,7 +541,7 @@ export async function startGatewayServer(
           });
           return;
         }
-        handleLocalMcpRequest(fail.index, rawStr, req, res);
+        await handleLocalMcpRequest(fail.index, rawStr, req, res);
         return;
       }
 
@@ -558,7 +562,7 @@ export async function startGatewayServer(
       });
       return;
     }
-    handleLocalMcpRequest(idx, rawStr, req, res);
+    await handleLocalMcpRequest(idx, rawStr, req, res);
   };
 
   const server = createServer((req, res) => {

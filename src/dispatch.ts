@@ -4,19 +4,9 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { findCommand, loadCatalog } from "./catalog.ts";
 import { parseArgs } from "./flags.ts";
-import { formatRead, listText, runCmd } from "./format.ts";
-import { searchCommands } from "./fuzzy.ts";
-import { syncSlashCommands } from "./sync.ts";
 import { EXIT_CODES, type IoStreams } from "./types.ts";
 import { formatHelp, formatHelpJson, getVerb } from "./verbs.ts";
-import { resolveUsageDir } from "./usage.ts";
-import { computeStats, formatStats, isEmptyStats } from "./usage-stats.ts";
-import { loadTwoLevelConfig } from "./config.ts";
-import { startGatewayServer } from "./gateway.ts";
-import { startRemoteHttpServer } from "./mcp-http.ts";
-import { runStdioBridge } from "./stdio-bridge.ts";
 
 const DEFAULT_REPO_URL = "https://github.com/buihongduc132/cli-agent-cmd.git";
 
@@ -194,6 +184,8 @@ export async function dispatch(
       }
       return EXIT_CODES.USAGE_ERROR;
     }
+    const { resolveUsageDir } = await import("./usage.ts");
+    const { computeStats, formatStats, isEmptyStats } = await import("./usage-stats.ts");
     const dir = resolveUsageDir(env);
     const stats = dir
       ? computeStats(dir, { ...opts, warn: (m) => stderr.write(m) })
@@ -211,6 +203,7 @@ export async function dispatch(
 
   if (canonicalVerb === "ping") {
     try {
+      const { loadCatalog } = await import("./catalog.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       if (isJson) {
         stdout.write(
@@ -249,6 +242,9 @@ export async function dispatch(
 
   if (canonicalVerb === "list" || canonicalVerb === "search") {
     try {
+      const { loadCatalog } = await import("./catalog.ts");
+      const { listText } = await import("./format.ts");
+      const { searchCommands } = await import("./fuzzy.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const query = positional.join(" ").trim();
       let commands = catalog.commands;
@@ -315,6 +311,8 @@ export async function dispatch(
     }
 
     try {
+      const { findCommand, loadCatalog } = await import("./catalog.ts");
+      const { formatRead } = await import("./format.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const cmdName = positional[0];
       const findResult = findCommand(catalog.commands, cmdName);
@@ -392,6 +390,8 @@ export async function dispatch(
     }
 
     try {
+      const { findCommand, loadCatalog } = await import("./catalog.ts");
+      const { runCmd } = await import("./format.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const cmdName = positional[0];
       const cmdArgs = positional.slice(1);
@@ -465,6 +465,8 @@ export async function dispatch(
     const isDryRun = Boolean(parsed.flags.dryRun);
 
     try {
+      const { loadCatalog } = await import("./catalog.ts");
+      const { syncSlashCommands } = await import("./sync.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const syncRes = await syncSlashCommands(outDir, cwd, {
         dryRun: isDryRun,
@@ -512,6 +514,7 @@ export async function dispatch(
       return EXIT_CODES.USAGE_ERROR;
     }
     try {
+      const { startRemoteHttpServer } = await import("./mcp-http.ts");
       const handle = await startRemoteHttpServer({
         host: opts.host || "127.0.0.1",
         port: opts.port ?? 8766,
@@ -519,6 +522,7 @@ export async function dispatch(
         repoUrl: opts.repoUrl || DEFAULT_REPO_URL,
         branch: opts.branch || "main",
         syncIntervalSeconds: opts.syncIntervalSeconds ?? 180,
+        outOfBandIndex: true,
       });
       if (isJson) {
         stdout.write(JSON.stringify({ status: "listening", mode: "remote", url: handle.url }, null, 2) + "\n");
@@ -549,6 +553,8 @@ export async function dispatch(
       return EXIT_CODES.USAGE_ERROR;
     }
     try {
+      const { loadTwoLevelConfig } = await import("./config.ts");
+      const { startGatewayServer } = await import("./gateway.ts");
       const cfg = loadTwoLevelConfig(env, opts.config);
       if (opts.host) cfg.gateway.host = opts.host;
       if (opts.port !== undefined) cfg.gateway.port = opts.port;
@@ -580,6 +586,8 @@ export async function dispatch(
       return EXIT_CODES.USAGE_ERROR;
     }
     try {
+      const { loadTwoLevelConfig } = await import("./config.ts");
+      const { runStdioBridge } = await import("./stdio-bridge.ts");
       const cfg = loadTwoLevelConfig(env, opts.config);
       const gatewayUrl =
         opts.url || `http://${cfg.gateway.host}:${cfg.gateway.port}/mcp`;
