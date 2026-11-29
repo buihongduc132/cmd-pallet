@@ -72,7 +72,7 @@ function createFixtureBareRepo(baseDir: string): { bareDir: string; workDir: str
   writeFileSync(join(workDir, "cmd-family/spb.yml"), "family: spb\n", "utf-8");
 
   git(workDir, ["add", "-A"]);
-  git(workDir, ["commit", "-m", "initial fixture"]);
+  git(workDir, ["commit", "--no-verify", "-m", "initial fixture"]);
   git(workDir, ["push", "-u", "origin", "main"]);
   const initialSha = git(workDir, ["rev-parse", "HEAD"]);
   return { bareDir, workDir, initialSha };
@@ -143,7 +143,7 @@ describe("Sparse-Git Remote Sync Engine", () => {
         "utf-8"
       );
       git(workDir, ["add", "cmds/pi/new-cmd.md"]);
-      git(workDir, ["commit", "-m", "add new-cmd"]);
+      git(workDir, ["commit", "--no-verify", "-m", "add new-cmd"]);
       git(workDir, ["push", "origin", "main"]);
       const newSha = git(workDir, ["rev-parse", "HEAD"]);
 

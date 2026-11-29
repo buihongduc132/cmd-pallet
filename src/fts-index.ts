@@ -375,8 +375,20 @@ export class FtsCommandIndex {
     }
 
     if (!match) return undefined;
-    const body = readCommandBody(this.repoDir, match.relPath);
-    return { ...match, body };
+    try {
+      const body = readCommandBody(this.repoDir, match.relPath);
+      return { ...match, body };
+    } catch (err: any) {
+      if (err?.code === "ENOENT" && !this.closed) {
+        const row = this.db
+          .prepare("SELECT body FROM commands_fts WHERE name = ? LIMIT 1")
+          .get(match.name) as { body?: string } | undefined;
+        if (row && typeof row.body === "string") {
+          return { ...match, body: row.body };
+        }
+      }
+      throw err;
+    }
   }
 
   close(): void {

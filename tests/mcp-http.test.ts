@@ -57,7 +57,7 @@ function createRemoteRepo(baseDir: string): { bareDir: string; workDir: string }
   );
 
   git(workDir, ["add", "-A"]);
-  git(workDir, ["commit", "-m", "init"]);
+  git(workDir, ["commit", "--no-verify", "-m", "init"]);
   git(workDir, ["push", "-u", "origin", "main"]);
   return { bareDir, workDir };
 }
@@ -325,7 +325,7 @@ describe("Streamable HTTP MCP Server", () => {
           "utf-8"
         );
         git(workDir, ["add", "cmds/pi/hot-swapped.md"]);
-        git(workDir, ["commit", "-m", "add hot-swapped"]);
+        git(workDir, ["commit", "--no-verify", "-m", "add hot-swapped"]);
         git(workDir, ["push", "origin", "main"]);
         const newSha = git(workDir, ["rev-parse", "HEAD"]);
 
