@@ -95,6 +95,32 @@ export interface IoStreams {
   usage?: { cmd?: string };
 }
 
+export interface GitSyncOptions {
+  repoUrl: string;
+  branch?: string;
+  cacheDir: string;
+  sparsePaths?: string[];
+  timeoutMs?: number;
+}
+
+export interface GitSyncResult {
+  sha: string;
+  changed: boolean;
+  stale: boolean;
+  repoDir: string;
+  error?: string;
+}
+
+export interface IndexedCommandMeta {
+  name: string;
+  description: string;
+  argumentHint?: string;
+  family?: string;
+  relPath: string;
+  format: "md";
+  sha: string;
+}
+
 export const EXIT_CODES = {
   OK: 0,
   RUNTIME_ERROR: 1,
