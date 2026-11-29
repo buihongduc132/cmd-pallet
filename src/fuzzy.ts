@@ -98,5 +98,38 @@ export function searchCommands(
     { text: (c) => c.description || "", weight: 2 },
     { text: (c) => c.content || "", weight: 1 },
   ];
-  return fuzzyRankMulti(q, commands, fields).map((s) => s.item);
+  const direct = fuzzyRankMulti(q, commands, fields);
+  if (!/\s+/.test(q)) {
+    return direct.map((s) => s.item);
+  }
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.length <= 1) {
+    return direct.map((s) => s.item);
+  }
+  const directScores = new Map<ExternalCommand, number>();
+  for (const d of direct) directScores.set(d.item, d.score);
+
+  return commands
+    .map((item) => {
+      let tokenSum = 0;
+      let allMatch = true;
+      for (const tok of tokens) {
+        let best = 0;
+        for (const field of fields) {
+          const weighted = fuzzyScore(tok, field.text(item)) * field.weight;
+          if (weighted > best) best = weighted;
+        }
+        if (best === 0) {
+          allMatch = false;
+          break;
+        }
+        tokenSum += best;
+      }
+      const dScore = directScores.get(item) ?? 0;
+      const score = allMatch ? Math.max(dScore, tokenSum) : dScore;
+      return { item, score };
+    })
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((s) => s.item);
 }

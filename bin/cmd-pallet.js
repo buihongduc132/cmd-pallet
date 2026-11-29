@@ -11,10 +11,10 @@ const hasStripTypes =
   (process.env.NODE_OPTIONS && process.env.NODE_OPTIONS.includes("strip-types"));
 
 if (hasStripTypes) {
-  const { runCli } = await import("../src/cli.ts");
+  const { runCli, drainAndExit, installEpipeHandlers } = await import("../src/cli.ts");
+  installEpipeHandlers();
   const exitCode = await runCli(process.argv.slice(2));
-  process.exitCode = exitCode;
-  process.exit(exitCode);
+  await drainAndExit(exitCode);
 } else {
   const nodeOptions = `${process.env.NODE_OPTIONS || ""} --experimental-strip-types --no-warnings=ExperimentalWarning`.trim();
   const env = { ...process.env, NODE_OPTIONS: nodeOptions };
