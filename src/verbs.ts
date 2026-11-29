@@ -55,6 +55,12 @@ export const VERBS: Record<string, VerbDefinition> = {
     usage: "cmd-pallet stats [--top N] [--host H] [--json]",
     acceptsJson: true,
   },
+  serve: {
+    name: "serve",
+    description: "Run shared Streamable HTTP MCP server (/mcp + /healthz) backed by sparse-git FTS5 index",
+    usage: "cmd-pallet serve [--host IP] [--port PORT] [--cache-dir DIR] [--repo-url URL] [--branch BRANCH] [--json]",
+    acceptsJson: true,
+  },
   help: {
     name: "help",
     description: "Display CLI usage and environment variables",

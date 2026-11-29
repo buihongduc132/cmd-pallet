@@ -13,6 +13,59 @@ import { EXIT_CODES, type IoStreams } from "./types.ts";
 import { formatHelp, formatHelpJson, getVerb } from "./verbs.ts";
 import { resolveUsageDir } from "./usage.ts";
 import { computeStats, formatStats, isEmptyStats } from "./usage-stats.ts";
+import { startRemoteHttpServer } from "./mcp-http.ts";
+
+const DEFAULT_REPO_URL = "https://github.com/buihongduc132/cli-agent-cmd.git";
+
+function parseServeArgs(
+  args: string[]
+): {
+  host?: string;
+  port?: number;
+  cacheDir?: string;
+  repoUrl?: string;
+  branch?: string;
+  syncIntervalSeconds?: number;
+} | { error: string } {
+  const out: {
+    host?: string;
+    port?: number;
+    cacheDir?: string;
+    repoUrl?: string;
+    branch?: string;
+    syncIntervalSeconds?: number;
+  } = {};
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--(host|port|cache-dir|repo-url|branch|sync-interval)(?:=(.*))?$/.exec(args[i]);
+    if (!m) return { error: `Unexpected argument: ${args[i]}` };
+    const value = m[2] ?? args[++i];
+    if (value === undefined || value === "") return { error: `Missing value for --${m[1]}` };
+    if (m[1] === "host") out.host = value;
+    else if (m[1] === "cache-dir") out.cacheDir = value;
+    else if (m[1] === "repo-url") out.repoUrl = value;
+    else if (m[1] === "branch") out.branch = value;
+    else if (m[1] === "port") {
+      if (!/^\d+$/.test(value)) return { error: `--port must be an integer, got: ${value}` };
+      out.port = Number(value);
+    } else if (m[1] === "sync-interval") {
+      if (!/^\d+$/.test(value)) return { error: `--sync-interval must be an integer, got: ${value}` };
+      out.syncIntervalSeconds = Number(value);
+    }
+  }
+  return out;
+}
+
+function waitForShutdownSignal(): Promise<void> {
+  return new Promise((resolve) => {
+    const onSig = () => {
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
+      resolve();
+    };
+    process.on("SIGINT", onSig);
+    process.on("SIGTERM", onSig);
+  });
+}
 
 const STATS_DEFAULT_TOP = 10;
 
@@ -400,6 +453,43 @@ export async function dispatch(
         );
       } else {
         stderr.write(`sync error: ${err?.message || "Sync failed"}\n`);
+      }
+      return EXIT_CODES.RUNTIME_ERROR;
+    }
+  }
+
+  if (canonicalVerb === "serve") {
+    const opts = parseServeArgs(positional);
+    if ("error" in opts) {
+      if (isJson) {
+        stdout.write(JSON.stringify({ error: opts.error }, null, 2) + "\n");
+      } else {
+        stderr.write(`${opts.error}\nUsage: ${verbDef.usage}\n`);
+      }
+      return EXIT_CODES.USAGE_ERROR;
+    }
+    try {
+      const handle = await startRemoteHttpServer({
+        host: opts.host || "127.0.0.1",
+        port: opts.port ?? 8766,
+        cacheDir: opts.cacheDir || env.CMD_PALLET_CACHE_DIR || join(homedir(), ".cache", "cmd-pallet"),
+        repoUrl: opts.repoUrl || DEFAULT_REPO_URL,
+        branch: opts.branch || "main",
+        syncIntervalSeconds: opts.syncIntervalSeconds ?? 180,
+      });
+      if (isJson) {
+        stdout.write(JSON.stringify({ status: "listening", mode: "remote", url: handle.url }, null, 2) + "\n");
+      } else {
+        stdout.write(`cmd-pallet serve listening on ${handle.url}\n`);
+      }
+      await waitForShutdownSignal();
+      await handle.close();
+      return EXIT_CODES.OK;
+    } catch (err: any) {
+      if (isJson) {
+        stdout.write(JSON.stringify({ error: err?.message || "Serve failed" }, null, 2) + "\n");
+      } else {
+        stderr.write(`serve error: ${err?.message || "Serve failed"}\n`);
       }
       return EXIT_CODES.RUNTIME_ERROR;
     }
