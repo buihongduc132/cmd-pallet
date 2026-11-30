@@ -1,5 +1,35 @@
 {
   "bhd-pad1": {
+    "_references__diskmap__api": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
+    "_references__diskmap__location": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
+    "_references__mesh-disk__dir-types": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
+    "_references__mesh-disk__diskmap-usage": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
+    "disk-cleanup": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
+    "disk-map": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
     "flow-resolve-false-blocker": {
       "read": {
         "2026-11-23T06": 1,
@@ -11,9 +41,19 @@
         "2026-11-23T15": 1
       }
     },
+    "mesh-disk-audit": {
+      "read": {
+        "2026-11-29T19": 1
+      }
+    },
     "notes-capture": {
       "get": {
         "2026-11-13T18": 1
+      }
+    },
+    "ops-disk-cleanup": {
+      "read": {
+        "2026-11-29T19": 1
       }
     },
     "to-pi-skill": {
