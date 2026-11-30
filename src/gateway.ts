@@ -18,7 +18,7 @@ import {
   request as httpsRequest,
 } from "node:https";
 import { join } from "node:path";
-import { expandHomePath, type TwoLevelConfig } from "./config.ts";
+import { expandHomePath, normalizeGatewayMcpUrl, type TwoLevelConfig } from "./config.ts";
 import type { FtsCommandIndex } from "./fts-index.ts";
 import type { HealthStatus } from "./mcp-http.ts";
 
@@ -259,7 +259,7 @@ function writeMcpPayload(
   statusCode: number,
   payload: unknown
 ): void {
-  const accept = String(req.headers.accept || "");
+  const accept = String(req.headers.accept || "").toLowerCase();
   const wantsSse =
     accept.includes("text/event-stream") &&
     !accept.includes("application/json") &&
@@ -276,6 +276,23 @@ function writeMcpPayload(
   writeJson(res, statusCode, payload);
 }
 
+function isValidJsonRpcId(id: unknown): id is string | number | null {
+  return (
+    id === null ||
+    typeof id === "string" ||
+    (typeof id === "number" && Number.isFinite(id))
+  );
+}
+
+function isValidJsonRpcParams(
+  params: unknown
+): params is Record<string, unknown> | undefined {
+  return (
+    params === undefined ||
+    (typeof params === "object" && params !== null && !Array.isArray(params))
+  );
+}
+
 function extractJsonRpcId(rawStr: string): string | number | null {
   try {
     const parsed = JSON.parse(rawStr);
@@ -287,7 +304,7 @@ function extractJsonRpcId(rawStr: string): string | number | null {
       parsed.id !== undefined
     ) {
       const id = (parsed as { id: unknown }).id;
-      if (typeof id === "string" || typeof id === "number" || id === null) {
+      if (isValidJsonRpcId(id)) {
         return id;
       }
     }
@@ -361,8 +378,20 @@ function handleLocalMcpRequest(
   ) {
     writeJson(res, 400, {
       jsonrpc: "2.0",
-      id: rpc?.id ?? null,
+      id:
+        rpc && typeof rpc === "object" && !Array.isArray(rpc) && isValidJsonRpcId(rpc.id)
+          ? rpc.id
+          : null,
       error: { code: -32600, message: "Invalid Request" },
+    });
+    return;
+  }
+
+  if (rpc.id !== undefined && !isValidJsonRpcId(rpc.id)) {
+    writeJson(res, 400, {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request: invalid id" },
     });
     return;
   }
@@ -373,12 +402,18 @@ function handleLocalMcpRequest(
     return;
   }
 
+  if (!isValidJsonRpcParams(rpc.params)) {
+    writeJson(res, 400, {
+      jsonrpc: "2.0",
+      id: rpc.id,
+      error: { code: -32602, message: "Invalid params: expected object" },
+    });
+    return;
+  }
+
   const id = rpc.id;
   const method = rpc.method as string;
-  const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<
-    string,
-    unknown
-  >;
+  const params = (rpc.params ?? {}) as Record<string, unknown>;
 
   if (method === "initialize") {
     const protocolVersion =
@@ -418,11 +453,29 @@ function handleLocalMcpRequest(
       });
       return;
     }
-    const toolName = String(params.name || "");
-    const toolArgs =
-      params.arguments && typeof params.arguments === "object"
-        ? (params.arguments as Record<string, unknown>)
-        : {};
+    if (typeof params.name !== "string" || !params.name) {
+      writeMcpPayload(req, res, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: tool name must be a non-empty string" },
+      });
+      return;
+    }
+    if (
+      params.arguments !== undefined &&
+      (typeof params.arguments !== "object" ||
+        params.arguments === null ||
+        Array.isArray(params.arguments))
+    ) {
+      writeMcpPayload(req, res, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: arguments must be an object" },
+      });
+      return;
+    }
+    const toolName = params.name;
+    const toolArgs = (params.arguments as Record<string, unknown> | undefined) ?? {};
     const outcome = mcpTools.executeMcpTool(index, toolName, toolArgs);
     if (outcome.kind === "unknown_tool") {
       writeMcpPayload(req, res, 200, {
@@ -456,13 +509,16 @@ export async function startGatewayServer(
   const host = config.gateway.host || "127.0.0.1";
   const port = config.gateway.port ?? 8767;
   const cacheDir = expandHomePath(config.local.cacheDir);
+  const remoteMcpUrl = normalizeGatewayMcpUrl(config.remote.url);
   const remoteHealthUrl = new URL(
     config.remote.healthPath || "/healthz",
-    config.remote.url
+    remoteMcpUrl
   ).toString();
 
   let activeLevel: "remote" | "local" = config.remote.enabled ? "remote" : "local";
   let consecutiveFailures = 0;
+  const isRemoteActive = (): boolean => activeLevel === "remote";
+  const isRemoteHealthy = (): boolean => activeLevel === "remote" && consecutiveFailures === 0;
   let remoteSuccessGen = 0;
   let localInitGen = 0;
   const localIndexDbPath = join(cacheDir, "index.db");
@@ -474,6 +530,7 @@ export async function startGatewayServer(
   let localReloadPromise: Promise<FtsCommandIndex | null> | null = null;
   let mcpToolsMod: McpToolsModule | null = null;
   let recoveryTimer: NodeJS.Timeout | null = null;
+  let probeInFlight = false;
   let lastRemoteMeta: { sha: string; commandCount: number } = {
     sha: "",
     commandCount: 0,
@@ -707,20 +764,28 @@ export async function startGatewayServer(
   const startRecoveryProbe = (): void => {
     if (!config.remote.enabled || recoveryTimer || closed) return;
     const interval = Math.max(50, config.remote.recoveryProbeIntervalMs || 15000);
-    recoveryTimer = setInterval(async () => {
+    recoveryTimer = setInterval(() => {
+      if (probeInFlight) return;
       if (closed || activeLevel === "remote") {
         stopRecoveryProbe();
         return;
       }
-      const probe = await probeRemoteHealth();
-      if (probe.ok && !closed) {
-        activeLevel = "remote";
-        if (probe.sha !== undefined) lastRemoteMeta.sha = probe.sha;
-        if (probe.commandCount !== undefined) lastRemoteMeta.commandCount = probe.commandCount;
-        stopRecoveryProbe();
-        resetRemoteHealthy();
-        await closeLocalIndex();
-      }
+      probeInFlight = true;
+      void (async () => {
+        try {
+          const probe = await probeRemoteHealth();
+          if (probe.ok && !closed) {
+            activeLevel = "remote";
+            if (probe.sha !== undefined) lastRemoteMeta.sha = probe.sha;
+            if (probe.commandCount !== undefined) lastRemoteMeta.commandCount = probe.commandCount;
+            stopRecoveryProbe();
+            resetRemoteHealthy();
+            await closeLocalIndex();
+          }
+        } finally {
+          probeInFlight = false;
+        }
+      })();
     }, interval);
     recoveryTimer.unref();
   };
@@ -805,6 +870,22 @@ export async function startGatewayServer(
 
       const idx = await ensureLocalIndex();
       if (!idx) {
+        if (!closed && isRemoteActive()) {
+          const probe = await probeRemoteHealth();
+          if (probe.ok) {
+            if (probe.sha !== undefined) lastRemoteMeta.sha = probe.sha;
+            if (probe.commandCount !== undefined) lastRemoteMeta.commandCount = probe.commandCount;
+            writeJson(res, 200, {
+              status: "ok",
+              mode: "gateway",
+              activeLevel: "remote",
+              sha: lastRemoteMeta.sha,
+              commandCount: lastRemoteMeta.commandCount,
+              rssBytes,
+            } satisfies HealthStatus);
+            return;
+          }
+        }
         writeJson(res, 503, {
           status: "unavailable",
           mode: "gateway",
@@ -867,11 +948,11 @@ export async function startGatewayServer(
 
     const rawStr = bodyData.buf.toString("utf-8");
 
-    if (activeLevel === "remote") {
+    const tryRemoteForward = async (): Promise<boolean> => {
       try {
         const upstream = await requestUpstream({
           method: "POST",
-          url: config.remote.url,
+          url: remoteMcpUrl,
           headers: {
             "content-type": String(req.headers["content-type"] || "application/json"),
             accept: String(req.headers.accept || "application/json, text/event-stream"),
@@ -880,9 +961,9 @@ export async function startGatewayServer(
           timeoutMs: config.remote.timeoutMs,
           httpAgent: getHttpAgent(),
           httpsAgent: getHttpsAgent(),
-          shouldDiscard: (status) => status === 202 || status >= 500,
+          shouldDiscard: (status) => status === 202 || status === 404 || status >= 500,
           onResponseStream: (statusCode, headers, upstreamRes, upstreamReq) => {
-            if (statusCode >= 500 || statusCode === 202) return false;
+            if (statusCode >= 500 || statusCode === 404 || statusCode === 202) return false;
             const ct = getHeaderFirst(headers, "content-type") || "";
             if (!ct.toLowerCase().includes("text/event-stream")) return false;
 
@@ -918,15 +999,15 @@ export async function startGatewayServer(
         });
 
         if (upstream.kind === "streamed") {
-          return;
+          return true;
         }
         if (upstream.statusCode === 202) {
           resetRemoteHealthy();
           res.writeHead(202);
           res.end();
-          return;
+          return true;
         }
-        if (upstream.statusCode < 500) {
+        if (upstream.statusCode < 500 && upstream.statusCode !== 404) {
           resetRemoteHealthy();
           const ct =
             getHeaderFirst(upstream.headers, "content-type") ||
@@ -936,24 +1017,40 @@ export async function startGatewayServer(
             "content-length": String(upstream.body.length),
           });
           res.end(upstream.body);
-          return;
+          return true;
         }
       } catch {
         if (res.headersSent) {
-          return;
+          return true;
         }
       }
+      return res.headersSent;
+    };
 
-      if (res.headersSent) {
+    if (activeLevel === "remote") {
+      if (await tryRemoteForward()) {
         return;
       }
 
-      const fail = await recordRemoteFailure();
-      const fallbackIdx = fail.tripped
+      let fail = await recordRemoteFailure();
+      let fallbackIdx = fail.tripped
         ? fail.index
         : config.local.enabled
           ? await ensureLocalIndex()
           : null;
+
+      if (!fallbackIdx && !closed && activeLevel === "remote" && consecutiveFailures === 0) {
+        if (await tryRemoteForward()) {
+          return;
+        }
+        fail = await recordRemoteFailure();
+        fallbackIdx = fail.tripped
+          ? fail.index
+          : config.local.enabled
+            ? await ensureLocalIndex()
+            : null;
+      }
+
       if (fallbackIdx) {
         const tools = mcpToolsMod ?? (mcpToolsMod = await import("./mcp-tools.ts"));
         handleLocalMcpRequest(fallbackIdx, tools, rawStr, req, res);
@@ -973,7 +1070,18 @@ export async function startGatewayServer(
       return;
     }
 
-    const idx = await ensureLocalIndex();
+    let idx = await ensureLocalIndex();
+    if (!idx && !closed && isRemoteHealthy()) {
+      if (await tryRemoteForward()) {
+        return;
+      }
+      const fail = await recordRemoteFailure();
+      idx = fail.tripped
+        ? fail.index
+        : config.local.enabled
+          ? await ensureLocalIndex()
+          : null;
+    }
     if (!idx) {
       writeJson(res, 503, {
         jsonrpc: "2.0",

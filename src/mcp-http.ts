@@ -10,6 +10,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { join } from "node:path";
+import { expandHomePath } from "./config.ts";
 import { buildFtsIndex, FtsCommandIndex } from "./fts-index.ts";
 import { loadCommandsFromSparseDir, syncFromRemote } from "./git-sync.ts";
 import { runOutOfBandIndexWorker } from "./index-worker-client.ts";
@@ -74,7 +75,7 @@ function writeMcpResponse(
   statusCode: number,
   payload: unknown
 ): void {
-  const accept = String(req.headers.accept || "");
+  const accept = String(req.headers.accept || "").toLowerCase();
   const wantsSse =
     accept.includes("text/event-stream") &&
     !accept.includes("application/json") &&
@@ -127,6 +128,23 @@ function readBoundedBody(
       reject(err);
     });
   });
+}
+
+function isValidJsonRpcId(id: unknown): id is string | number | null {
+  return (
+    id === null ||
+    typeof id === "string" ||
+    (typeof id === "number" && Number.isFinite(id))
+  );
+}
+
+function isValidJsonRpcParams(
+  params: unknown
+): params is Record<string, unknown> | undefined {
+  return (
+    params === undefined ||
+    (typeof params === "object" && params !== null && !Array.isArray(params))
+  );
 }
 
 export function createMcpHandler(
@@ -203,8 +221,20 @@ export function createMcpHandler(
     ) {
       writeJson(res, 400, {
         jsonrpc: "2.0",
-        id: rpc?.id ?? null,
+        id:
+          rpc && typeof rpc === "object" && !Array.isArray(rpc) && isValidJsonRpcId(rpc.id)
+            ? rpc.id
+            : null,
         error: { code: -32600, message: "Invalid Request" },
+      });
+      return;
+    }
+
+    if (rpc.id !== undefined && !isValidJsonRpcId(rpc.id)) {
+      writeJson(res, 400, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request: invalid id" },
       });
       return;
     }
@@ -216,12 +246,18 @@ export function createMcpHandler(
       return;
     }
 
+    if (!isValidJsonRpcParams(rpc.params)) {
+      writeJson(res, 400, {
+        jsonrpc: "2.0",
+        id: rpc.id,
+        error: { code: -32602, message: "Invalid params: expected object" },
+      });
+      return;
+    }
+
     const id = rpc.id;
     const method = rpc.method as string;
-    const params = (rpc.params && typeof rpc.params === "object" ? rpc.params : {}) as Record<
-      string,
-      unknown
-    >;
+    const params = (rpc.params ?? {}) as Record<string, unknown>;
 
     if (method === "initialize") {
       const protocolVersion =
@@ -263,11 +299,29 @@ export function createMcpHandler(
         return;
       }
 
-      const toolName = String(params.name || "");
-      const toolArgs =
-        params.arguments && typeof params.arguments === "object"
-          ? (params.arguments as Record<string, unknown>)
-          : {};
+      if (typeof params.name !== "string" || !params.name) {
+        writeMcpResponse(req, res, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: tool name must be a non-empty string" },
+        });
+        return;
+      }
+      if (
+        params.arguments !== undefined &&
+        (typeof params.arguments !== "object" ||
+          params.arguments === null ||
+          Array.isArray(params.arguments))
+      ) {
+        writeMcpResponse(req, res, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: arguments must be an object" },
+        });
+        return;
+      }
+      const toolName = params.name;
+      const toolArgs = (params.arguments as Record<string, unknown> | undefined) ?? {};
       const outcome = executeMcpTool(index, toolName, toolArgs);
 
       if (outcome.kind === "unknown_tool") {
@@ -303,6 +357,7 @@ export async function startRemoteHttpServer(
 ): Promise<RemoteServerHandle> {
   const host = opts.host || "127.0.0.1";
   const port = opts.port ?? 8766;
+  const cacheDir = expandHomePath(opts.cacheDir);
   let currentIndex: FtsCommandIndex | null = null;
   let syncInFlight: Promise<void> | null = null;
   let lastStale = false;
@@ -313,13 +368,13 @@ export async function startRemoteHttpServer(
       const syncRes = await runOutOfBandIndexWorker({
         repoUrl: opts.repoUrl,
         branch: opts.branch || "main",
-        cacheDir: opts.cacheDir,
+        cacheDir,
         sparsePaths: opts.sparsePaths,
         timeoutMs: opts.syncTimeoutMs,
       });
       lastStale = syncRes.stale;
       lastError = syncRes.error;
-      const indexDbPath = join(opts.cacheDir, "index.db");
+      const indexDbPath = join(cacheDir, "index.db");
       const needsOpen =
         !currentIndex ||
         syncRes.changed ||
@@ -335,14 +390,14 @@ export async function startRemoteHttpServer(
     const syncRes = await syncFromRemote({
       repoUrl: opts.repoUrl,
       branch: opts.branch || "main",
-      cacheDir: opts.cacheDir,
+      cacheDir,
       sparsePaths: opts.sparsePaths,
       timeoutMs: opts.syncTimeoutMs,
     });
     lastStale = syncRes.stale;
     lastError = syncRes.error;
 
-    const indexDbPath = join(opts.cacheDir, "index.db");
+    const indexDbPath = join(cacheDir, "index.db");
     const needsRebuild =
       !currentIndex ||
       syncRes.changed ||
@@ -352,18 +407,22 @@ export async function startRemoteHttpServer(
     if (!needsRebuild) return;
 
     if (!syncRes.changed && existsSync(indexDbPath) && !currentIndex) {
-      const opened = FtsCommandIndex.open(indexDbPath, syncRes.repoDir);
-      if (opened.sha() === syncRes.sha) {
-        currentIndex = opened;
-        return;
+      try {
+        const opened = FtsCommandIndex.open(indexDbPath, syncRes.repoDir);
+        if (opened.sha() === syncRes.sha) {
+          currentIndex = opened;
+          return;
+        }
+        opened.close();
+      } catch {
+        // corrupt or 0-byte index.db — fall through to rebuild
       }
-      opened.close();
     }
 
     const commands = loadCommandsFromSparseDir(syncRes.repoDir, syncRes.sha);
     const builtPath = buildFtsIndex({
       repoDir: syncRes.repoDir,
-      cacheDir: opts.cacheDir,
+      cacheDir,
       sha: syncRes.sha,
       commands,
     });

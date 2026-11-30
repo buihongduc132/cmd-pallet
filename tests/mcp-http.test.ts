@@ -553,4 +553,254 @@ describe("Streamable HTTP MCP Server", () => {
       expect(hasFreshDistTree(srcDir, distDir)).toBe(false);
     });
   });
+
+  it("gap2_inprocess_server_rebuilds_zero_byte_and_corrupt_index_db_on_unchanged_sha", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const cacheDir = join(dir, "cache");
+
+      const remote1 = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+        outOfBandIndex: false,
+      });
+      await remote1.close();
+
+      // Case A: 0-byte index.db while SHA is unchanged
+      writeFileSync(join(cacheDir, "index.db"), "", "utf-8");
+      const remoteZero = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+        outOfBandIndex: false,
+      });
+      try {
+        const res = await fetch(`${remoteZero.url}/healthz`);
+        expect(res.status).toBe(200);
+        const h = (await res.json()) as any;
+        expect(h.commandCount).toBe(4);
+      } finally {
+        await remoteZero.close();
+      }
+
+      // Case B: corrupt bytes in index.db while SHA is unchanged
+      writeFileSync(join(cacheDir, "index.db"), "corrupt", "utf-8");
+      const remoteCorrupt = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+        outOfBandIndex: false,
+      });
+      try {
+        const res = await fetch(`${remoteCorrupt.url}/healthz`);
+        expect(res.status).toBe(200);
+        const h = (await res.json()) as any;
+        expect(h.commandCount).toBe(4);
+      } finally {
+        await remoteCorrupt.close();
+      }
+    });
+  });
+
+  it("gap7_and_gap10_guards_toString_null_case_insensitive_sse_and_jsonrpc_id_params", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const cacheDir = join(dir, "cache");
+      const remote = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir,
+        syncIntervalSeconds: 0,
+      });
+
+      try {
+        // Gap 7: {"toString": null} in cmd_search, cmd_get, cmd_palette, and tool name
+        const searchObjRes = await fetch(`${remote.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "cmd_search", arguments: { query: { toString: null } } },
+          }),
+        });
+        expect(searchObjRes.status).toBe(200);
+        const searchObj = (await searchObjRes.json()) as any;
+        expect(searchObj.id).toBe(2);
+        expect(searchObj.result?.isError).toBe(true);
+
+        const getObjRes = await fetch(`${remote.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: { toString: null } } },
+          }),
+        });
+        expect(getObjRes.status).toBe(200);
+        const getObj = (await getObjRes.json()) as any;
+        expect(getObj.id).toBe(3);
+        expect(getObj.result?.isError).toBe(true);
+
+        const toolNameObjRes = await fetch(`${remote.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: { toString: null }, arguments: {} },
+          }),
+        });
+        expect(toolNameObjRes.status).toBe(200);
+        const toolNameObj = (await toolNameObjRes.json()) as any;
+        expect(toolNameObj.id).toBe(4);
+        expect(toolNameObj.error?.code).toBe(-32602);
+
+        // Gap 10 (a): Case-insensitive Accept: TEXT/EVENT-STREAM
+        const sseRes = await fetch(`${remote.url}/mcp`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "TEXT/EVENT-STREAM",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "ping", params: {} }),
+        });
+        expect(sseRes.status).toBe(200);
+        expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+        const sseText = await sseRes.text();
+        expect(sseText).toContain('"id":10');
+
+        // Gap 10 (b): Invalid JSON-RPC id types -> 400 -32600
+        for (const badId of [{ bad: 1 }, true, [1]]) {
+          const badIdRes = await fetch(`${remote.url}/mcp`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: badId, method: "ping" }),
+          });
+          expect(badIdRes.status).toBe(400);
+          const j = (await badIdRes.json()) as any;
+          expect(j.id).toBeNull();
+          expect(j.error?.code).toBe(-32600);
+        }
+
+        // Gap 10 (c): Invalid params (array) -> 400 -32602
+        const badParamsRes = await fetch(`${remote.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "ping", params: [1, 2] }),
+        });
+        expect(badParamsRes.status).toBe(400);
+        const badParamsJson = (await badParamsRes.json()) as any;
+        expect(badParamsJson.id).toBe(12);
+        expect(badParamsJson.error?.code).toBe(-32602);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  it("gap11_startRemoteHttpServer_and_cli_serve_expand_tilde_cache_dir", async () => {
+    await withTempDir(async (dir) => {
+      const { existsSync } = await import("node:fs");
+      const { spawn } = await import("node:child_process");
+      const { resolve } = await import("node:path");
+      const { bareDir } = createRemoteRepo(dir);
+      const fakeHome = join(dir, "home");
+      const workCwd = join(dir, "cwd");
+      mkdirSync(fakeHome, { recursive: true });
+      mkdirSync(workCwd, { recursive: true });
+
+      // 1. Direct startRemoteHttpServer with ~/... cacheDir
+      const origHome = process.env.HOME;
+      process.env.HOME = fakeHome;
+      let remote: Awaited<ReturnType<typeof startRemoteHttpServer>> | null = null;
+      try {
+        remote = await startRemoteHttpServer({
+          host: "127.0.0.1",
+          port: 0,
+          repoUrl: bareDir,
+          branch: "main",
+          cacheDir: "~/direct-tilde-cache",
+          syncIntervalSeconds: 0,
+          outOfBandIndex: false,
+        });
+        expect(existsSync(join(fakeHome, "direct-tilde-cache", "index.db"))).toBe(true);
+        expect(existsSync(join(process.cwd(), "~"))).toBe(false);
+      } finally {
+        if (remote) await remote.close();
+        process.env.HOME = origHome;
+      }
+
+      // 2. CLI `serve --cache-dir ~/cli-tilde-cache` subprocess
+      const binPath = resolve(process.cwd(), "bin/cmd-pallet.js");
+      await new Promise<void>((resolveProc, rejectProc) => {
+        const child = spawn(
+          process.execPath,
+          [
+            binPath,
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--cache-dir",
+            "~/cli-tilde-cache",
+            "--repo-url",
+            bareDir,
+            "--sync-interval",
+            "0",
+          ],
+          {
+            cwd: workCwd,
+            env: { ...process.env, HOME: fakeHome },
+            stdio: ["ignore", "pipe", "pipe"],
+          }
+        );
+        let out = "";
+        let err = "";
+        let killed = false;
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          rejectProc(new Error(`serve timed out; out=${out} err=${err}`));
+        }, 15_000);
+        child.stdout.on("data", (d) => {
+          out += d.toString("utf-8");
+          if (!killed && out.includes("cmd-pallet serve listening")) {
+            killed = true;
+            child.kill("SIGTERM");
+          }
+        });
+        child.stderr.on("data", (d) => {
+          err += d.toString("utf-8");
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          if (code !== 0 && !killed) {
+            rejectProc(new Error(`serve failed code=${code}: ${err}`));
+          } else {
+            resolveProc();
+          }
+        });
+      });
+
+      expect(existsSync(join(fakeHome, "cli-tilde-cache", "index.db"))).toBe(true);
+      expect(existsSync(join(workCwd, "~"))).toBe(false);
+    });
+  });
 });

@@ -50,14 +50,42 @@ function toLowerAsciiCode(code: number): number {
   return code >= 65 && code <= 90 ? code + 32 : code;
 }
 
+export const MAX_FUZZY_RAW_LENGTH = 8192;
+export const MAX_FUZZY_QUERY_LENGTH = 512;
+export const MAX_FUZZY_TOKENS = 24;
+export const MAX_FUZZY_TOKEN_LENGTH = 128;
+
+export function dedupeQueryTokens(
+  raw: string,
+  maxTokens = MAX_FUZZY_TOKENS
+): string[] {
+  if (typeof raw !== "string") return [];
+  const bounded = raw.slice(0, MAX_FUZZY_RAW_LENGTH).trim();
+  if (!bounded) return [];
+
+  const parts = bounded.split(/\s+/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i].slice(0, MAX_FUZZY_TOKEN_LENGTH);
+    if (!tok) continue;
+    const key = tok.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tok);
+    if (out.length >= maxTokens) break;
+  }
+  return out;
+}
+
 export function fuzzyScore(
   query: string,
   candidate: string,
   opts?: FuzzyScoreOptions
 ): number {
-  const qStr = typeof query === "string" ? query : String(query || "");
+  const qStr = typeof query === "string" ? query : "";
   if (!qStr) return 1;
-  const cStr = typeof candidate === "string" ? candidate : String(candidate || "");
+  const cStr = typeof candidate === "string" ? candidate : "";
   const qLen = qStr.length;
   const cLen = cStr.length;
   if (qLen > cLen) return 0;
@@ -131,15 +159,10 @@ export function searchCommands(
   commands: ExternalCommand[],
   query: string
 ): ExternalCommand[] {
-  const q = String(query || "").trim();
-  if (!q) return commands;
-  const direct = fuzzyRankMulti(q, commands, COMMAND_FIELDS);
-  if (!/\s+/.test(q)) {
-    const out: ExternalCommand[] = new Array(direct.length);
-    for (let i = 0; i < direct.length; i++) out[i] = direct[i].item;
-    return out;
-  }
-  const tokens = q.split(/\s+/).filter(Boolean);
+  const tokens = dedupeQueryTokens(query);
+  if (tokens.length === 0) return commands;
+  const directQuery = tokens.join(" ").slice(0, MAX_FUZZY_QUERY_LENGTH);
+  const direct = fuzzyRankMulti(directQuery, commands, COMMAND_FIELDS);
   if (tokens.length <= 1) {
     const out: ExternalCommand[] = new Array(direct.length);
     for (let i = 0; i < direct.length; i++) out[i] = direct[i].item;

@@ -248,4 +248,111 @@ describe("SQLite FTS5 Low-RAM Index", () => {
       }
     });
   });
+
+  it("gap1_deduplicates_and_caps_tokens_for_fast_bounded_search", async () => {
+    await withTempDir((dir) => {
+      const repoDir = join(dir, "repo");
+      mkdirSync(join(repoDir, "cmds/pi"), { recursive: true });
+      const sha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+      const commands: IndexedCommandMeta[] = [];
+
+      for (let i = 0; i < 469; i++) {
+        const name = i === 0 ? "spb-plan" : `alpha-${String(i).padStart(3, "0")}`;
+        const relPath = `cmds/pi/${name}.md`;
+        writeFileSync(
+          join(repoDir, relPath),
+          `---\ndescription: Sample command ${i} for plan and alpha\n---\nBody content ${i}\n`,
+          "utf-8"
+        );
+        commands.push({
+          name,
+          description: `Sample command ${i} for plan and alpha`,
+          family: i === 0 ? "spb" : "alpha",
+          relPath,
+          format: "md",
+          sha,
+        });
+      }
+
+      const cacheDir = join(dir, "cache");
+      const dbPath = buildFtsIndex({ repoDir, cacheDir, sha, commands });
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+
+      try {
+        expect(sanitizeFtsQuery("plan ".repeat(500))).toBe('"plan"*');
+        expect(sanitizeFtsQuery("Plan plan PLAN")).toBe('"Plan"*');
+        const manyDistinct = Array.from({ length: 50 }, (_, i) => `tok${i}`).join(" ");
+        expect(sanitizeFtsQuery(manyDistinct).split(" ").length).toBeLessThanOrEqual(24);
+
+        const cases: Array<[string, number]> = [
+          ["plan ".repeat(1000), 50],
+          ["a ".repeat(500), 50],
+          ["a ".repeat(200), 500],
+        ];
+        for (const [q, limit] of cases) {
+          const t0 = performance.now();
+          const hits = idx.search(q, limit);
+          const elapsedMs = performance.now() - t0;
+          expect(elapsedMs).toBeLessThan(100);
+          expect(hits.length).toBeGreaterThan(0);
+          expect(hits.length).toBeLessThanOrEqual(limit);
+        }
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it("gap8_get_rejects_empty_grok_slug_and_traversal_paths", async () => {
+    await withTempDir((dir) => {
+      const repoDir = join(dir, "repo");
+      mkdirSync(join(repoDir, "cmds/pi"), { recursive: true });
+      writeFileSync(join(repoDir, "cmds/pi/日本語.md"), "---\ndescription: Japanese\n---\nBody jp\n", "utf-8");
+      writeFileSync(join(repoDir, "cmds/pi/etc-passwd.md"), "---\ndescription: Etc passwd\n---\nBody ep\n", "utf-8");
+
+      const sha = "sha-gap8";
+      const commands: IndexedCommandMeta[] = [
+        {
+          name: "日本語",
+          description: "Japanese",
+          relPath: "cmds/pi/日本語.md",
+          format: "md",
+          sha,
+        },
+        {
+          name: "etc-passwd",
+          description: "Etc passwd",
+          relPath: "cmds/pi/etc-passwd.md",
+          format: "md",
+          sha,
+        },
+      ];
+
+      const dbPath = buildFtsIndex({ repoDir, cacheDir: join(dir, "cache"), sha, commands });
+      const idx = FtsCommandIndex.open(dbPath, repoDir);
+      try {
+        expect(idx.get("../../")).toBeUndefined();
+        expect(idx.get("---")).toBeUndefined();
+        expect(idx.get("../../etc/passwd")).toBeUndefined();
+        expect(idx.get("..\\..\\etc\\passwd")).toBeUndefined();
+        expect(idx.get("日本語")?.name).toBe("日本語");
+        expect(idx.get("etc-passwd")?.name).toBe("etc-passwd");
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it("gap2_open_throws_and_closes_handle_on_zero_byte_or_corrupt_db", async () => {
+    await withTempDir((dir) => {
+      const { repoDir } = setupRepoFixtures(dir);
+      const zeroDb = join(dir, "zero.db");
+      writeFileSync(zeroDb, "", "utf-8");
+      expect(() => FtsCommandIndex.open(zeroDb, repoDir)).toThrow();
+
+      const corruptDb = join(dir, "corrupt.db");
+      writeFileSync(corruptDb, "not-a-sqlite-db", "utf-8");
+      expect(() => FtsCommandIndex.open(corruptDb, repoDir)).toThrow();
+    });
+  });
 });

@@ -98,7 +98,10 @@ function toExternalCommand(
 }
 
 function readCmdText(index: FtsCommandIndex, rawName: unknown): ToolCallOutcome {
-  const clean = String(rawName || "").replace(/^\/+/, "").trim();
+  if (typeof rawName !== "string") {
+    return { kind: "ok", text: "Invalid command name: expected string", isError: true };
+  }
+  const clean = rawName.replace(/^\/+/, "").trim();
   if (!clean) {
     return { kind: "ok", text: "No command named ", isError: true };
   }
@@ -112,13 +115,19 @@ function runCmdText(
   rawName: unknown,
   rawArgs: unknown
 ): ToolCallOutcome {
-  const clean = String(rawName || "").replace(/^\/+/, "").trim();
+  if (typeof rawName !== "string") {
+    return { kind: "ok", text: "Invalid command name: expected string", isError: true };
+  }
+  if (rawArgs !== undefined && typeof rawArgs !== "string") {
+    return { kind: "ok", text: "Invalid args: expected string", isError: true };
+  }
+  const clean = rawName.replace(/^\/+/, "").trim();
   if (!clean) {
     return { kind: "ok", text: "No command named ", isError: true };
   }
   const cmd = index.get(clean);
   if (!cmd) return { kind: "ok", text: `No command named ${clean}`, isError: true };
-  const extra = String(rawArgs ?? "");
+  const extra = typeof rawArgs === "string" ? rawArgs : "";
   const { invocation, output } = runCmd(toExternalCommand(cmd), extra);
   return { kind: "ok", text: `Invoked: ${invocation}\n\n# ${cmd.name}\n\n${output}` };
 }
@@ -133,12 +142,18 @@ export function executeMcpTool(
   args: Record<string, unknown> = {}
 ): ToolCallOutcome {
   if (toolName === "cmd_palette") {
-    const sub = args.subaction === undefined ? "help" : String(args.subaction);
+    if (args.subaction !== undefined && typeof args.subaction !== "string") {
+      return { kind: "ok", text: "Invalid subaction: expected string", isError: true };
+    }
+    const sub = typeof args.subaction === "string" ? args.subaction : "help";
     if (sub === "help") {
       return { kind: "ok", text: helpText() };
     }
     if (sub === "list") {
-      const q = args.query ? String(args.query) : "";
+      if (args.query !== undefined && typeof args.query !== "string") {
+        return { kind: "ok", text: "Invalid query: expected string", isError: true };
+      }
+      const q = typeof args.query === "string" ? args.query : "";
       const hits = q ? index.search(q, 50) : index.list();
       return { kind: "ok", text: listText(hits) || "No commands found." };
     }
@@ -162,7 +177,10 @@ export function executeMcpTool(
   }
 
   if (toolName === "cmd_search") {
-    const query = String(args.query || "");
+    if (args.query !== undefined && typeof args.query !== "string") {
+      return { kind: "ok", text: "Invalid query: expected string", isError: true };
+    }
+    const query = typeof args.query === "string" ? args.query : "";
     const rawLimit = typeof args.limit === "number" ? args.limit : 50;
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 50;
     const hits = index.search(query, limit);

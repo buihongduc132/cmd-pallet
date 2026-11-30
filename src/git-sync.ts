@@ -218,18 +218,41 @@ function stripQuotes(val: string): string {
   return trimmed;
 }
 
+function isYamlFrontmatterBlock(block: string | undefined): boolean {
+  if (block === undefined) return true;
+  const lines = block.split(/\r?\n/);
+  let sawKeyValue = false;
+  for (const line of lines) {
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    if (/^[A-Za-z_][A-Za-z0-9_.-]*\s*:/.test(line)) {
+      sawKeyValue = true;
+      continue;
+    }
+    if (sawKeyValue && /^(?:\s+\S|\s*-\s+)/.test(line)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 export function parseCommandMarkdown(
   raw: string,
   fallbackName: string
 ): ParsedCommandMarkdown {
-  const match = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n([\s\S]*))?$/);
-  const format: "md" | "headerless" = match ? "md" : "headerless";
-  let fm: Record<string, string> = {};
-  let body = raw;
+  const cleaned = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const match = cleaned.match(
+    /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n([\s\S]*))?$/
+  );
+  const isFrontmatter = Boolean(match && isYamlFrontmatterBlock(match[1]));
+  const format: "md" | "headerless" = isFrontmatter ? "md" : "headerless";
+  const fm: Record<string, string> = {};
+  let body = cleaned;
 
-  if (match) {
+  if (isFrontmatter && match) {
     body = match[2] ?? "";
-    for (const line of match[1].split(/\r?\n/)) {
+    const fmBlock = match[1] ?? "";
+    for (const line of fmBlock.split(/\r?\n/)) {
       const idx = line.indexOf(":");
       if (idx > 0) {
         const key = line.slice(0, idx).trim().toLowerCase();
@@ -269,6 +292,7 @@ export function parseCommandMarkdown(
 }
 
 function scanMarkdownDir(
+  realRoot: string,
   dir: string,
   relPrefix: string,
   nameFn: (stem: string) => string,
@@ -278,12 +302,27 @@ function scanMarkdownDir(
   out: IndexedCommandMeta[]
 ): void {
   if (!existsSync(dir)) return;
-  const entries = readdirSync(dir).sort();
+  let realDir: string;
+  try {
+    realDir = realpathSync(dir);
+  } catch {
+    return;
+  }
+  if (realDir !== realRoot && !realDir.startsWith(realRoot + sep)) {
+    return;
+  }
+
+  const entries = readdirSync(realDir).sort();
   for (const entry of entries) {
     if (!entry.toLowerCase().endsWith(".md")) continue;
-    const fullPath = join(dir, entry);
+    const fullPath = join(realDir, entry);
+    let realTarget: string;
     try {
-      const st = statSync(fullPath);
+      realTarget = realpathSync(fullPath);
+      if (!realTarget.startsWith(realRoot + sep)) {
+        continue;
+      }
+      const st = statSync(realTarget);
       if (!st.isFile()) continue;
     } catch {
       continue;
@@ -296,7 +335,7 @@ function scanMarkdownDir(
 
     let raw: string;
     try {
-      raw = readFileSync(fullPath, "utf-8");
+      raw = readFileSync(realTarget, "utf-8");
     } catch {
       continue;
     }
@@ -328,10 +367,18 @@ export function loadCommandsFromSparseDir(
   repoDir: string,
   sha: string
 ): IndexedCommandMeta[] {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(repoDir);
+  } catch {
+    return [];
+  }
+
   const seen = new Set<string>();
   const out: IndexedCommandMeta[] = [];
 
   scanMarkdownDir(
+    realRoot,
     join(repoDir, "cmds/pi"),
     "cmds/pi",
     (stem) => stem,
@@ -342,6 +389,7 @@ export function loadCommandsFromSparseDir(
   );
 
   scanMarkdownDir(
+    realRoot,
     join(repoDir, "cmds/opencode/ospx"),
     "cmds/opencode/ospx",
     (stem) => (stem.startsWith("ospx__") ? stem : `ospx__${stem}`),

@@ -12,20 +12,38 @@ import {
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { grokCommandName } from "./naming.ts";
-import { fuzzyRankMulti, fuzzyScore, type FuzzyField } from "./fuzzy.ts";
+import {
+  dedupeQueryTokens,
+  fuzzyRankMulti,
+  fuzzyScore,
+  MAX_FUZZY_QUERY_LENGTH,
+  MAX_FUZZY_RAW_LENGTH,
+  MAX_FUZZY_TOKEN_LENGTH,
+  MAX_FUZZY_TOKENS,
+  type FuzzyField,
+} from "./fuzzy.ts";
 import { readCommandBody } from "./git-sync.ts";
 import type { IndexedCommandMeta } from "./types.ts";
 
 const FTS5_OPERATORS = new Set(["AND", "OR", "NOT", "NEAR"]);
 
 export function sanitizeFtsQuery(query: string): string {
-  const raw = String(query || "").trim();
+  if (typeof query !== "string") return "";
+  const raw = query.slice(0, MAX_FUZZY_RAW_LENGTH).trim();
   if (!raw) return "";
 
-  const tokens = raw
-    .split(/[^\p{L}\p{N}]+/u)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && !FTS5_OPERATORS.has(t));
+  const parts = raw.split(/[^\p{L}\p{N}]+/u);
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const t = parts[i].trim().slice(0, MAX_FUZZY_TOKEN_LENGTH);
+    if (!t || FTS5_OPERATORS.has(t)) continue;
+    const key = t.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tokens.push(t);
+    if (tokens.length >= MAX_FUZZY_TOKENS) break;
+  }
 
   if (tokens.length === 0) return "";
   return tokens.map((t) => `"${t.replace(/"/g, "")}"*`).join(" ");
@@ -189,47 +207,56 @@ export class FtsCommandIndex {
 
   static open(indexDbPath: string, repoDir: string): FtsCommandIndex {
     const db = new DatabaseSync(indexDbPath, { readOnly: true });
-    db.exec("PRAGMA query_only = ON; PRAGMA cache_size = -512; PRAGMA mmap_size = 0;");
+    try {
+      db.exec("PRAGMA query_only = ON; PRAGMA cache_size = -512; PRAGMA mmap_size = 0;");
 
-    const rows = db
-      .prepare(
-        `SELECT name, description, argument_hint, family, rel_path, format, sha
-         FROM commands_meta
-         ORDER BY name ASC`
-      )
-      .all() as Array<{
-      name: string;
-      description: string;
-      argument_hint: string;
-      family: string;
-      rel_path: string;
-      format: string;
-      sha: string;
-    }>;
+      const rows = db
+        .prepare(
+          `SELECT name, description, argument_hint, family, rel_path, format, sha
+           FROM commands_meta
+           ORDER BY name ASC`
+        )
+        .all() as Array<{
+        name: string;
+        description: string;
+        argument_hint: string;
+        family: string;
+        rel_path: string;
+        format: string;
+        sha: string;
+      }>;
 
-    const meta: IndexedCommandMeta[] = rows.map((r) => ({
-      name: r.name,
-      description: r.description,
-      argumentHint: r.argument_hint || undefined,
-      family: r.family || undefined,
-      relPath: r.rel_path,
-      format: r.format === "headerless" ? "headerless" : "md",
-      sha: r.sha,
-    }));
+      const meta: IndexedCommandMeta[] = rows.map((r) => ({
+        name: r.name,
+        description: r.description,
+        argumentHint: r.argument_hint || undefined,
+        family: r.family || undefined,
+        relPath: r.rel_path,
+        format: r.format === "headerless" ? "headerless" : "md",
+        sha: r.sha,
+      }));
 
-    let indexSha = meta[0]?.sha || "";
-    if (!indexSha) {
-      try {
-        const shaRow = db
-          .prepare("SELECT value FROM index_meta WHERE key = 'sha'")
-          .get() as { value?: string } | undefined;
-        if (shaRow?.value) indexSha = shaRow.value;
-      } catch {
-        // index_meta optional
+      let indexSha = meta[0]?.sha || "";
+      if (!indexSha) {
+        try {
+          const shaRow = db
+            .prepare("SELECT value FROM index_meta WHERE key = 'sha'")
+            .get() as { value?: string } | undefined;
+          if (shaRow?.value) indexSha = shaRow.value;
+        } catch {
+          // index_meta optional
+        }
       }
-    }
 
-    return new FtsCommandIndex(db, repoDir, meta, indexSha);
+      return new FtsCommandIndex(db, repoDir, meta, indexSha);
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+      throw err;
+    }
   }
 
   getPragmas(): IndexPragmas {
@@ -267,9 +294,17 @@ export class FtsCommandIndex {
   }
 
   search(query: string, limit = 50): IndexedCommandMeta[] {
-    const q = String(query || "").trim();
+    const safeLimit =
+      Number.isFinite(limit) && limit > 0
+        ? Math.min(Math.floor(limit), 5000)
+        : limit <= 0
+          ? 0
+          : 50;
+    if (safeLimit === 0) return [];
+
+    const q = typeof query === "string" ? query.slice(0, MAX_FUZZY_RAW_LENGTH).trim() : "";
     if (!q) {
-      return this.meta.slice(0, limit);
+      return this.meta.slice(0, safeLimit);
     }
 
     const results: IndexedCommandMeta[] = [];
@@ -285,7 +320,7 @@ export class FtsCommandIndex {
              ORDER BY bm25(commands_fts, 3.0, 2.0, 1.5, 1.0, 1.0)
              LIMIT ?`
           )
-          .all(ftsQuery, limit) as Array<{ name: string }>;
+          .all(ftsQuery, safeLimit) as Array<{ name: string }>;
 
         for (const row of rows) {
           const hit = this.byName.get(row.name.toLowerCase());
@@ -299,29 +334,26 @@ export class FtsCommandIndex {
       }
     }
 
-    if (results.length < limit) {
+    if (results.length < safeLimit) {
       const fuzzyHits = this.fuzzyFallback(q);
       for (const hit of fuzzyHits) {
         if (!seen.has(hit.name)) {
           seen.add(hit.name);
           results.push(hit);
-          if (results.length >= limit) break;
+          if (results.length >= safeLimit) break;
         }
       }
     }
 
-    return results.slice(0, limit);
+    return results.slice(0, safeLimit);
   }
 
   private fuzzyFallback(query: string): IndexedCommandMeta[] {
-    const direct = fuzzyRankMulti(query, this.meta, META_FIELDS);
-    if (!/\s+/.test(query)) {
-      const out: IndexedCommandMeta[] = new Array(direct.length);
-      for (let i = 0; i < direct.length; i++) out[i] = direct[i].item;
-      return out;
-    }
+    const tokens = dedupeQueryTokens(query);
+    if (tokens.length === 0) return [];
 
-    const tokens = query.split(/\s+/).filter(Boolean);
+    const directQuery = tokens.join(" ").slice(0, MAX_FUZZY_QUERY_LENGTH);
+    const direct = fuzzyRankMulti(directQuery, this.meta, META_FIELDS);
     if (tokens.length <= 1) {
       const out: IndexedCommandMeta[] = new Array(direct.length);
       for (let i = 0; i < direct.length; i++) out[i] = direct[i].item;
@@ -368,8 +400,11 @@ export class FtsCommandIndex {
   }
 
   get(name: string): (IndexedCommandMeta & { body: string }) | undefined {
-    const raw = String(name || "").replace(/^\/+/, "").trim();
+    const raw = (typeof name === "string" ? name : "").replace(/^\/+/, "").trim();
     if (!raw) return undefined;
+    if (raw.includes("..") || raw.includes("/") || raw.includes("\\")) {
+      return undefined;
+    }
 
     const qLower = raw.toLowerCase();
     const qUnderToDash = raw.replace(/__/g, "-").toLowerCase();
@@ -386,7 +421,7 @@ export class FtsCommandIndex {
           mUnderToDash === qUnderToDash ||
           mUnderToDash === qLower ||
           mLower === qUnderToDash ||
-          mDashed === qDashed
+          (qDashed.length > 0 && mDashed === qDashed)
         );
       });
     }

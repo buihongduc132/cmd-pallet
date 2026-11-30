@@ -129,6 +129,7 @@ export function loadTwoLevelConfig(
   if (env.CMD_PALLET_REMOTE_URL) {
     cfg.remote.url = env.CMD_PALLET_REMOTE_URL;
   }
+  cfg.remote.url = normalizeGatewayMcpUrl(cfg.remote.url);
   if (env.CMD_PALLET_GATEWAY_PORT) {
     const p = Number(env.CMD_PALLET_GATEWAY_PORT);
     if (Number.isInteger(p) && p >= 0 && p <= 65535) {

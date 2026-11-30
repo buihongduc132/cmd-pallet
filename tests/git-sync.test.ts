@@ -265,4 +265,50 @@ describe("Sparse-Git Remote Sync Engine", () => {
       expect(existsSync(join(res.repoDir, "unrelated-dir"))).toBe(false);
     });
   });
+
+  it("gap6_scanMarkdownDir_skips_escaping_symlinks_without_leaking_or_crashing_buildFtsIndex", async () => {
+    await withTempDir(async (dir) => {
+      const { buildFtsIndex } = await import("../src/fts-index.ts");
+      const outsidePath = join(dir, "outside.md");
+      writeFileSync(outsidePath, "TOP_SECRET_LINE\nSecret body\n", "utf-8");
+
+      const repoDir = join(dir, "repo");
+      mkdirSync(join(repoDir, "cmds/pi"), { recursive: true });
+      writeFileSync(
+        join(repoDir, "cmds/pi/spb-plan.md"),
+        "---\ndescription: Valid command\n---\nValid body.\n",
+        "utf-8"
+      );
+      symlinkSync(outsidePath, join(repoDir, "cmds/pi/escape.md"));
+
+      const cmds = loadCommandsFromSparseDir(repoDir, "sha1");
+      expect(cmds.map((c) => c.name)).toEqual(["spb-plan"]);
+      expect(JSON.stringify(cmds)).not.toContain("TOP_SECRET_LINE");
+
+      const dbPath = buildFtsIndex({
+        repoDir,
+        cacheDir: join(dir, "cache"),
+        sha: "sha1",
+        commands: cmds,
+      });
+      expect(existsSync(dbPath)).toBe(true);
+    });
+  });
+
+  it("gap9_parseCommandMarkdown_handles_empty_frontmatter_bom_and_multi_hr_headerless", () => {
+    const emptyFm = parseCommandMarkdown("---\n---\nActual body\n", "a");
+    expect(emptyFm.format).toBe("md");
+    expect(emptyFm.body).toBe("Actual body\n");
+    expect(emptyFm.description).toBe("Actual body");
+
+    const bomFm = parseCommandMarkdown("\uFEFF---\ndescription: Bom\n---\nBody\n", "b");
+    expect(bomFm.format).toBe("md");
+    expect(bomFm.description).toBe("Bom");
+    expect(bomFm.body).toBe("Body\n");
+
+    const multiHr = parseCommandMarkdown("---\nSection 1\n---\nSection 2\n", "c");
+    expect(multiHr.format).toBe("headerless");
+    expect(multiHr.body).toContain("Section 1");
+    expect(multiHr.body).toContain("Section 2");
+  });
 });

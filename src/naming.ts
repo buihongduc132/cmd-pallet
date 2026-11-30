@@ -3,7 +3,8 @@
  */
 
 export function grokCommandName(name: string): string {
-  return String(name || "")
+  const raw = typeof name === "string" ? name : "";
+  return raw
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")

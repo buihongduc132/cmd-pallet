@@ -514,11 +514,14 @@ export async function dispatch(
       return EXIT_CODES.USAGE_ERROR;
     }
     try {
+      const { expandHomePath } = await import("./config.ts");
       const { startRemoteHttpServer } = await import("./mcp-http.ts");
       const handle = await startRemoteHttpServer({
         host: opts.host || "127.0.0.1",
         port: opts.port ?? 8766,
-        cacheDir: opts.cacheDir || env.CMD_PALLET_CACHE_DIR || join(homedir(), ".cache", "cmd-pallet"),
+        cacheDir: expandHomePath(
+          opts.cacheDir || env.CMD_PALLET_CACHE_DIR || join(homedir(), ".cache", "cmd-pallet")
+        ),
         repoUrl: opts.repoUrl || DEFAULT_REPO_URL,
         branch: opts.branch || "main",
         syncIntervalSeconds: opts.syncIntervalSeconds ?? 180,
@@ -553,12 +556,12 @@ export async function dispatch(
       return EXIT_CODES.USAGE_ERROR;
     }
     try {
-      const { loadTwoLevelConfig } = await import("./config.ts");
+      const { expandHomePath, loadTwoLevelConfig } = await import("./config.ts");
       const { startGatewayServer } = await import("./gateway.ts");
       const cfg = loadTwoLevelConfig(env, opts.config);
       if (opts.host) cfg.gateway.host = opts.host;
       if (opts.port !== undefined) cfg.gateway.port = opts.port;
-      if (opts.cacheDir) cfg.local.cacheDir = opts.cacheDir;
+      if (opts.cacheDir) cfg.local.cacheDir = expandHomePath(opts.cacheDir);
 
       const handle = await startGatewayServer(cfg);
       if (isJson) {

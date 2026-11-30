@@ -1409,4 +1409,394 @@ describe("2-Level Config, Failover Gateway & Stdio Bridge", () => {
       }
     });
   });
+
+  it("gap3_stdio_bridge_synthesizes_jsonrpc_error_on_non_json_or_empty_and_retries_econnrefused", async () => {
+    await withTempDir(async () => {
+      // (a) & (b) & (c): 502 plain text, 503 empty body, 503 non-JSON-RPC JSON
+      let mode: "502_text" | "503_empty" | "503_non_rpc" = "502_text";
+      const badServer = createServer((_req, res) => {
+        if (mode === "502_text") {
+          res.writeHead(502, { "content-type": "text/plain" });
+          res.end("Bad Gateway");
+        } else if (mode === "503_empty") {
+          res.writeHead(503);
+          res.end();
+        } else {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unavailable" }));
+        }
+      });
+      await new Promise<void>((resolveListen) => badServer.listen(0, "127.0.0.1", () => resolveListen()));
+      const bAddr = badServer.address();
+      if (!bAddr || typeof bAddr === "string") throw new Error("bad addr");
+
+      try {
+        for (const m of ["502_text", "503_empty", "503_non_rpc"] as const) {
+          mode = m;
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          let outText = "";
+          stdout.on("data", (chunk) => {
+            outText += chunk.toString("utf-8");
+          });
+
+          const bridgePromise = runStdioBridge({
+            gatewayUrl: `http://127.0.0.1:${bAddr.port}/mcp`,
+            stdin,
+            stdout,
+          });
+          stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }) + "\n");
+          stdin.end();
+          await bridgePromise;
+
+          const parsed = JSON.parse(outText.trim());
+          expect(parsed.jsonrpc).toBe("2.0");
+          expect(parsed.id).toBe(9);
+          expect(parsed.error?.code).toBe(-32000);
+        }
+      } finally {
+        await new Promise<void>((resolveClose) => badServer.close(() => resolveClose()));
+      }
+
+      // (d) ECONNREFUSED port starts listening ~70ms later -> bounded retry succeeds
+      const probeServer = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 9, result: {} }));
+      });
+      // Reserve an ephemeral port, close it, then re-bind after 70ms
+      await new Promise<void>((resolveListen) => probeServer.listen(0, "127.0.0.1", () => resolveListen()));
+      const pAddr = probeServer.address();
+      if (!pAddr || typeof pAddr === "string") throw new Error("bad addr");
+      const reservedPort = pAddr.port;
+      await new Promise<void>((resolveClose) => probeServer.close(() => resolveClose()));
+
+      const delayedServer = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 9, result: {} }));
+      });
+      const listenTimer = setTimeout(() => {
+        delayedServer.listen(reservedPort, "127.0.0.1");
+      }, 70);
+
+      try {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        let outText = "";
+        stdout.on("data", (chunk) => {
+          outText += chunk.toString("utf-8");
+        });
+        const bridgePromise = runStdioBridge({
+          gatewayUrl: `http://127.0.0.1:${reservedPort}/mcp`,
+          stdin,
+          stdout,
+        });
+        stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }) + "\n");
+        stdin.end();
+        await bridgePromise;
+
+        const parsed = JSON.parse(outText.trim());
+        expect(parsed.id).toBe(9);
+        expect(parsed.result).toEqual({});
+      } finally {
+        clearTimeout(listenTimer);
+        await new Promise<void>((resolveClose) => delayedServer.close(() => resolveClose()));
+      }
+    });
+  });
+
+  it("gap4_normalizes_remote_url_in_config_and_gateway_and_fails_over_on_404", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const cfgTrailing = loadTwoLevelConfig({
+        CMD_PALLET_CONFIG: join(dir, "missing.json"),
+        CMD_PALLET_REMOTE_URL: "http://127.0.0.1:18766/mcp/",
+      });
+      expect(cfgTrailing.remote.url).toBe("http://127.0.0.1:18766/mcp");
+      const cfgBare = loadTwoLevelConfig({
+        CMD_PALLET_CONFIG: join(dir, "missing.json"),
+        CMD_PALLET_REMOTE_URL: "http://127.0.0.1:18766",
+      });
+      expect(cfgBare.remote.url).toBe("http://127.0.0.1:18766/mcp");
+
+      const remote = await startRemoteHttpServer({
+        host: "127.0.0.1",
+        port: 0,
+        repoUrl: bareDir,
+        branch: "main",
+        cacheDir: join(dir, "remote-cache"),
+        syncIntervalSeconds: 0,
+      });
+
+      try {
+        for (const rawRemoteUrl of [`${remote.url}/mcp/`, `${remote.url}`]) {
+          const gw = await startGatewayServer({
+            ...DEFAULT_TWO_LEVEL_CONFIG,
+            remote: {
+              ...DEFAULT_TWO_LEVEL_CONFIG.remote,
+              url: rawRemoteUrl,
+            },
+            local: {
+              ...DEFAULT_TWO_LEVEL_CONFIG.local,
+              repoUrl: bareDir,
+              cacheDir: join(dir, "local-cache"),
+            },
+            gateway: { host: "127.0.0.1", port: 0 },
+          });
+          try {
+            const hRes = await fetch(`${gw.url}/healthz`);
+            expect(hRes.status).toBe(200);
+            const pingRes = await fetch(`${gw.url}/mcp`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+            });
+            expect(pingRes.status).toBe(200);
+            expect(await pingRes.json()).toEqual({ jsonrpc: "2.0", id: 1, result: {} });
+          } finally {
+            await gw.close();
+          }
+        }
+      } finally {
+        await remote.close();
+      }
+
+      // Upstream 404 on /mcp triggers local fallback rather than forwarding 404
+      const server404 = createServer((req, res) => {
+        if (req.url === "/healthz") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", mode: "remote", activeLevel: "remote", sha: "s", commandCount: 1, rssBytes: 1 }));
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+      });
+      await new Promise<void>((resolveListen) => server404.listen(0, "127.0.0.1", () => resolveListen()));
+      const addr404 = server404.address();
+      if (!addr404 || typeof addr404 === "string") throw new Error("bad addr");
+
+      const gw404 = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${addr404.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 500,
+          failureThreshold: 1,
+          recoveryProbeIntervalMs: 60_000,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache-404"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const res = await fetch(`${gw404.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "cmd_get", arguments: { name: "spb-plan" } },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const j = (await res.json()) as any;
+        expect(j.id).toBe(5);
+        expect(j.result.content[0].text).toContain("Plan body for $ARGUMENTS.");
+      } finally {
+        await gw404.close();
+        await new Promise<void>((resolveClose) => server404.close(() => resolveClose()));
+      }
+    });
+  });
+
+  it("gap5_recovery_during_local_init_avoids_503_and_recovery_probe_does_not_overlap", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      let remoteHealthy = false;
+      let slowHealthDelayMs = 0;
+      let inFlightHealth = 0;
+      let maxInFlightHealth = 0;
+
+      const mockRemote = createServer((req, res) => {
+        if (req.url === "/healthz") {
+          inFlightHealth += 1;
+          if (inFlightHealth > maxInFlightHealth) maxInFlightHealth = inFlightHealth;
+          const finish = () => {
+            inFlightHealth -= 1;
+            if (!remoteHealthy) {
+              res.writeHead(503);
+              res.end();
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                status: "ok",
+                mode: "remote",
+                activeLevel: "remote",
+                sha: "rec-sha",
+                commandCount: 1,
+                rssBytes: 1,
+              })
+            );
+          };
+          if (slowHealthDelayMs > 0) {
+            setTimeout(finish, slowHealthDelayMs);
+          } else {
+            finish();
+          }
+          return;
+        }
+        if (!remoteHealthy) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 10, result: {} }));
+      });
+      await new Promise<void>((resolveListen) => mockRemote.listen(0, "127.0.0.1", () => resolveListen()));
+      const rAddr = mockRemote.address();
+      if (!rAddr || typeof rAddr === "string") throw new Error("bad addr");
+
+      // Part A: Recovery mid-localInitPromise returns 200 (never spurious 503)
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 500,
+          failureThreshold: 1,
+          recoveryProbeIntervalMs: 80,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache-race"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const flipTimer = setTimeout(() => {
+          remoteHealthy = true;
+        }, 30);
+        const res = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "ping" }),
+        });
+        clearTimeout(flipTimer);
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as any;
+        expect(json.id).toBe(10);
+        expect(json.result).toEqual({});
+      } finally {
+        await gw.close();
+      }
+
+      // Part B: probeInFlight prevents overlapping health probes when interval < probe latency
+      remoteHealthy = false;
+      slowHealthDelayMs = 150;
+      inFlightHealth = 0;
+      maxInFlightHealth = 0;
+
+      const gwOverlap = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: {
+          enabled: true,
+          url: `http://127.0.0.1:${rAddr.port}/mcp`,
+          healthPath: "/healthz",
+          timeoutMs: 400,
+          failureThreshold: 1,
+          recoveryProbeIntervalMs: 50,
+        },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          enabled: false,
+          cacheDir: join(dir, "disabled-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        await fetch(`${gwOverlap.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+        });
+        await new Promise((r) => setTimeout(r, 320));
+        expect(maxInFlightHealth).toBe(1);
+      } finally {
+        await gwOverlap.close();
+        mockRemote.closeIdleConnections?.();
+        await new Promise<void>((resolveClose) => mockRemote.close(() => resolveClose()));
+      }
+    });
+  });
+
+  it("gap7_and_gap10_local_gateway_guards_toString_null_sse_case_and_jsonrpc_id_params", async () => {
+    await withTempDir(async (dir) => {
+      const { bareDir } = createRemoteRepo(dir);
+      const gw = await startGatewayServer({
+        ...DEFAULT_TWO_LEVEL_CONFIG,
+        remote: { ...DEFAULT_TWO_LEVEL_CONFIG.remote, enabled: false },
+        local: {
+          ...DEFAULT_TWO_LEVEL_CONFIG.local,
+          repoUrl: bareDir,
+          cacheDir: join(dir, "local-cache"),
+        },
+        gateway: { host: "127.0.0.1", port: 0 },
+      });
+
+      try {
+        const searchObjRes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "cmd_search", arguments: { query: { toString: null } } },
+          }),
+        });
+        expect(searchObjRes.status).toBe(200);
+        const searchObj = (await searchObjRes.json()) as any;
+        expect(searchObj.id).toBe(2);
+        expect(searchObj.result?.isError).toBe(true);
+
+        const sseRes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "TEXT/EVENT-STREAM" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+        });
+        expect(sseRes.status).toBe(200);
+        expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+
+        const badIdRes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: { bad: 1 }, method: "ping" }),
+        });
+        expect(badIdRes.status).toBe(400);
+        expect(((await badIdRes.json()) as any).error?.code).toBe(-32600);
+
+        const badParamsRes = await fetch(`${gw.url}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping", params: [1, 2] }),
+        });
+        expect(badParamsRes.status).toBe(400);
+        expect(((await badParamsRes.json()) as any).error?.code).toBe(-32602);
+      } finally {
+        await gw.close();
+      }
+    });
+  });
 });
