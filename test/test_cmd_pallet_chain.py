@@ -68,3 +68,9 @@ def test_tiny_timeout_is_clamped_to_floor():
 def test_tiny_timeout_warns_in_dry_run():
     r = run("--chain", "10-findings-persist", "--requirement", "t", "--dry-run", "--timeout", "60")
     assert r.returncode == 0 and "raised to" in r.stderr
+
+
+def test_bad_min_timeout_env_does_not_crash():
+    env = dict(os.environ, CMD_PALLET_CHAIN_MIN_TIMEOUT="abc")
+    r = subprocess.run([sys.executable, "-c", f"import importlib.util as u;s=u.spec_from_file_location('c','{BIN}');m=u.module_from_spec(s);s.loader.exec_module(m);print(m.MIN_TIMEOUT)"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0 and r.stdout.strip() == "900"

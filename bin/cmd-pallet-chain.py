@@ -40,7 +40,10 @@ from datetime import datetime, timezone
 DEFAULT_TIMEOUT = int(os.environ.get("CMD_PALLET_CHAIN_TIMEOUT", "3600"))  # 1h per hop
 # An agent hop (agy/pi cold start + review) cannot finish in 40-100s; callers passing such
 # values got rc124 with no verdict (K12). Floor protects against it; override via env.
-MIN_TIMEOUT = int(os.environ.get("CMD_PALLET_CHAIN_MIN_TIMEOUT", "900"))
+try:
+    MIN_TIMEOUT = int(os.environ.get("CMD_PALLET_CHAIN_MIN_TIMEOUT", "900"))
+except ValueError:
+    MIN_TIMEOUT = 900
 
 
 def effective_timeout(requested: int) -> int:
