@@ -38,6 +38,18 @@ import time
 from datetime import datetime, timezone
 
 DEFAULT_TIMEOUT = int(os.environ.get("CMD_PALLET_CHAIN_TIMEOUT", "3600"))  # 1h per hop
+# An agent hop (agy/pi cold start + review) cannot finish in 40-100s; callers passing such
+# values got rc124 with no verdict (K12). Floor protects against it; override via env.
+MIN_TIMEOUT = int(os.environ.get("CMD_PALLET_CHAIN_MIN_TIMEOUT", "900"))
+
+
+def effective_timeout(requested: int) -> int:
+    """Clamp a too-small per-hop --timeout up to MIN_TIMEOUT (warns on stderr)."""
+    if requested < MIN_TIMEOUT:
+        print(f"cmd-pallet-chain: --timeout {requested}s too small for an agent hop; "
+              f"raised to {MIN_TIMEOUT}s (CMD_PALLET_CHAIN_MIN_TIMEOUT)", file=sys.stderr)
+        return MIN_TIMEOUT
+    return requested
 
 
 def die(code: int, msg: str) -> "None":
@@ -256,6 +268,7 @@ def main() -> int:
                     help="store full run logs here (default: .cmd-pallet-chain-logs/ under workdir; every hop gets prompt+output+meta files)")
     ap.add_argument("--json", action="store_true", help="machine-readable run report")
     args = ap.parse_args()
+    args.timeout = effective_timeout(args.timeout)
 
     chain_raw = args.chain
     chain: "list[str]" = []
@@ -364,7 +377,7 @@ def main() -> int:
             report["failedHop"] = idx + 1
             if args.json:
                 print(json.dumps(report, indent=2))
-            die(4, f"hop {idx+1} ('{name}') agent exited {rc} — chain aborted (previous outputs retained in report)")
+            die(4, f"hop {idx+1} ('{name}') agent exited {rc}{' (TIMEOUT after ' + str(args.timeout) + 's)' if rc == 124 else ''} — chain aborted (previous outputs retained in report)")
 
     report["status"] = "completed"
     report["finishedAt"] = datetime.now(timezone.utc).isoformat()

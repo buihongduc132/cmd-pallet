@@ -56,3 +56,15 @@ def test_agent_whitelist():
 def test_empty_requirement_rejected():
     r = run("--chain", "10-findings-persist", "--requirement", "  ", "--dry-run")
     assert r.returncode == 2
+
+
+def test_tiny_timeout_is_clamped_to_floor():
+    """K12 (rc124): callers passed --timeout 40/60/90; an agent hop cannot finish in that time."""
+    assert cpc.effective_timeout(40) == cpc.MIN_TIMEOUT
+    assert cpc.effective_timeout(90) == cpc.MIN_TIMEOUT
+    assert cpc.effective_timeout(7200) == 7200
+
+
+def test_tiny_timeout_warns_in_dry_run():
+    r = run("--chain", "10-findings-persist", "--requirement", "t", "--dry-run", "--timeout", "60")
+    assert r.returncode == 0 and "raised to" in r.stderr
