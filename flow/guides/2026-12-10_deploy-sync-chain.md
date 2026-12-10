@@ -35,6 +35,12 @@ edit cmd (cli-agent-cmd) ─► commit ─► push origin main ─┬─► bhd-
    - Proof: dry-run `puts=0`; PLAY RECAP `failed=0 unreachable=0` per host; `grep -c <emoji-name> ~/.agents/skills/slack-emoji-autocomplete/hooks/emoji-data.ts` > 0.
 6. Steps 3-5 = one loop in `scripts/emoji-sync-daemon.sh` (pm2 `emoji-sync`, 600 s). Daemon stopped → run steps by hand, then restart daemon.
 
+## Gotchas (lessons 2026-12-10)
+- Shared host clone (main4) has OTHER live lanes committing / `pull --rebase` on local main → NEVER move `refs/heads/main` by hand (update-ref / reset). HEAD may be detached mid-rebase; you clobber their branch. Host busy → skip it, report, let the lane merge.
+- Plumbing merge: `git merge-tree --write-tree` exits 1 on conflict; piping to `head` hides it → check exit code unpiped; grep tree for `<<<<<<<` before commit-tree.
+- zsh does NOT word-split `$VAR` in `for f in $FILES` → run such loops under `bash -c`.
+- `git stash` blocked by git-guard on cmd repo → do not stash foreign dirty files; merge only when the merge touches no dirty path.
+
 ## Known gaps (2026-12-10)
 - pm2 `emoji-sync` on bhd-main2 = stopped; its slack-configuration checkout is 324 commits behind origin.
 - `slackcli` not on non-interactive ssh PATH → use reconcile dry-run as proof.
