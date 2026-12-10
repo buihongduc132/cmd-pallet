@@ -1,0 +1,6 @@
+kind: guides
+description: |
+  guides docs (cmd-pallet flow knowledge base)
+documents:
+  - file: 2026-12-10_deploy-sync-chain.md
+    title: Deploy + sync chain — commit/push/merge main, all bhd-* hosts, Slack / slack-dashboard / Claude emoji
