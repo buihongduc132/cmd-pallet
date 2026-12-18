@@ -40,6 +40,8 @@ edit cmd (cli-agent-cmd) ─► commit ─► push origin main ─┬─► bhd-
 - Plumbing merge: `git merge-tree --write-tree` exits 1 on conflict; piping to `head` hides it → check exit code unpiped; grep tree for `<<<<<<<` before commit-tree.
 - zsh does NOT word-split `$VAR` in `for f in $FILES` → run such loops under `bash -c`.
 - `git stash` blocked by git-guard on cmd repo → do not stash foreign dirty files; merge only when the merge touches no dirty path.
+- (2026-12-18) Bare `git fetch -q` under `timeout` can fail SILENTLY → stale `origin/main`, push rejected. Use `git fetch origin main` and confirm with `git ls-remote origin refs/heads/main`.
+- (2026-12-18) Union-merge (`git merge-file --union`) of family yml / scopes.yml leaves DUPLICATE keys; `yaml.safe_load` hides them (last wins). Check with a strict duplicate-key loader, then fix `members_count` via `validate_scopes.py`.
 
 ## Known gaps (2026-12-10)
 - pm2 `emoji-sync` on bhd-main2 = stopped; its slack-configuration checkout is 324 commits behind origin.
