@@ -5,6 +5,11 @@
         "2026-12-11T13": 1
       }
     },
+    "agent-suggest-context": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
     "disk-cleanup": {
       "read": {
         "2026-11-24T09": 1
