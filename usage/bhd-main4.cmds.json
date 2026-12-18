@@ -2,12 +2,13 @@
   "bhd-main4": {
     "agent-suggest-cmd": {
       "read": {
-        "2026-12-11T13": 1
+        "2026-12-11T13": 1,
+        "2026-12-18T13": 1
       }
     },
     "agent-suggest-context": {
       "read": {
-        "2026-12-18T13": 1
+        "2026-12-18T13": 2
       }
     },
     "disk-cleanup": {
@@ -28,6 +29,76 @@
     "ops-disk-cleanup": {
       "run": {
         "2026-11-24T09": 1
+      }
+    },
+    "slack-board-admin-deploy": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-admin-emoji": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-admin-hooks": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-admin-slack-app": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-context": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-autotag": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-cleanup": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-enroll": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-link": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-link-recent": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-rules": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-ops-status": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-board-use": {
+      "read": {
+        "2026-12-18T13": 1
+      }
+    },
+    "slack-dash-use": {
+      "read": {
+        "2026-12-18T13": 1
       }
     }
   }
