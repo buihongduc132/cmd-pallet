@@ -20,3 +20,6 @@ usage/.lock
 usage/*.tmp*
 usage/*.corrupt-*
 usage/.sync-*
+
+# gc (Gas City) generated skill symlinks — host-local
+.agents/
