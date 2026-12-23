@@ -36,6 +36,7 @@ edit cmd (cli-agent-cmd) ─► commit ─► push origin main ─┬─► bhd-
 6. Steps 3-5 = one loop in `scripts/emoji-sync-daemon.sh` (pm2 `emoji-sync`, 600 s). Daemon stopped → run steps by hand, then restart daemon.
 
 ## Gotchas (lessons 2026-12-10)
+- (2026-12-23) Host has STAGED foreign files + local commits → `git merge` refuses (non-ff needs a clean index). Do NOT stash or unstage. Build the merge in a temp worktree (`git worktree add --detach $T HEAD; git -C $T merge origin/main`), then in the clone `git merge --ff-only <that sha>`: staged files stay byte-identical when origin does not touch them. Proven on bhd-main2.
 - Shared host clone (main4) has OTHER live lanes committing / `pull --rebase` on local main → NEVER move `refs/heads/main` by hand (update-ref / reset). HEAD may be detached mid-rebase; you clobber their branch. Host busy → skip it, report, let the lane merge.
 - Plumbing merge: `git merge-tree --write-tree` exits 1 on conflict; piping to `head` hides it → check exit code unpiped; grep tree for `<<<<<<<` before commit-tree.
 - zsh does NOT word-split `$VAR` in `for f in $FILES` → run such loops under `bash -c`.
