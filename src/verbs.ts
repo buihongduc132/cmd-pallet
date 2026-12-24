@@ -55,6 +55,24 @@ export const VERBS: Record<string, VerbDefinition> = {
     usage: "cmd-pallet stats [--top N] [--host H] [--json]",
     acceptsJson: true,
   },
+  serve: {
+    name: "serve",
+    description: "Run shared Streamable HTTP MCP server (/mcp + /healthz) backed by sparse-git FTS5 index",
+    usage: "cmd-pallet serve [--host IP] [--port PORT] [--cache-dir DIR] [--repo-url URL] [--branch BRANCH] [--json]",
+    acceptsJson: true,
+  },
+  gateway: {
+    name: "gateway",
+    description: "Run 2-level local failover HTTP MCP gateway (remote + lazy local sparse-git fallback)",
+    usage: "cmd-pallet gateway [--config PATH] [--host IP] [--port PORT] [--cache-dir DIR] [--json]",
+    acceptsJson: true,
+  },
+  bridge: {
+    name: "bridge",
+    description: "Run stdio JSON-RPC MCP bridge forwarding to local HTTP gateway",
+    usage: "cmd-pallet bridge [--url URL] [--config PATH]",
+    acceptsJson: false,
+  },
   help: {
     name: "help",
     description: "Display CLI usage and environment variables",

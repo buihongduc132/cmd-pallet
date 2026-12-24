@@ -4,15 +4,101 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { findCommand, loadCatalog } from "./catalog.ts";
 import { parseArgs } from "./flags.ts";
-import { formatRead, listText, runCmd } from "./format.ts";
-import { searchCommands } from "./fuzzy.ts";
-import { syncSlashCommands } from "./sync.ts";
 import { EXIT_CODES, type IoStreams } from "./types.ts";
 import { formatHelp, formatHelpJson, getVerb } from "./verbs.ts";
-import { resolveUsageDir } from "./usage.ts";
-import { computeStats, formatStats, isEmptyStats } from "./usage-stats.ts";
+
+const DEFAULT_REPO_URL = "https://github.com/buihongduc132/cli-agent-cmd.git";
+
+function parseServeArgs(
+  args: string[]
+): {
+  host?: string;
+  port?: number;
+  cacheDir?: string;
+  repoUrl?: string;
+  branch?: string;
+  syncIntervalSeconds?: number;
+} | { error: string } {
+  const out: {
+    host?: string;
+    port?: number;
+    cacheDir?: string;
+    repoUrl?: string;
+    branch?: string;
+    syncIntervalSeconds?: number;
+  } = {};
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--(host|port|cache-dir|repo-url|branch|sync-interval)(?:=(.*))?$/.exec(args[i]);
+    if (!m) return { error: `Unexpected argument: ${args[i]}` };
+    const value = m[2] ?? args[++i];
+    if (value === undefined || value === "") return { error: `Missing value for --${m[1]}` };
+    if (m[1] === "host") out.host = value;
+    else if (m[1] === "cache-dir") out.cacheDir = value;
+    else if (m[1] === "repo-url") out.repoUrl = value;
+    else if (m[1] === "branch") out.branch = value;
+    else if (m[1] === "port") {
+      if (!/^\d+$/.test(value)) return { error: `--port must be an integer, got: ${value}` };
+      out.port = Number(value);
+    } else if (m[1] === "sync-interval") {
+      if (!/^\d+$/.test(value)) return { error: `--sync-interval must be an integer, got: ${value}` };
+      out.syncIntervalSeconds = Number(value);
+    }
+  }
+  return out;
+}
+
+function parseGatewayArgs(
+  args: string[]
+): {
+  config?: string;
+  host?: string;
+  port?: number;
+  cacheDir?: string;
+} | { error: string } {
+  const out: { config?: string; host?: string; port?: number; cacheDir?: string } = {};
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--(config|host|port|cache-dir)(?:=(.*))?$/.exec(args[i]);
+    if (!m) return { error: `Unexpected argument: ${args[i]}` };
+    const value = m[2] ?? args[++i];
+    if (value === undefined || value === "") return { error: `Missing value for --${m[1]}` };
+    if (m[1] === "config") out.config = value;
+    else if (m[1] === "host") out.host = value;
+    else if (m[1] === "cache-dir") out.cacheDir = value;
+    else if (m[1] === "port") {
+      if (!/^\d+$/.test(value)) return { error: `--port must be an integer, got: ${value}` };
+      out.port = Number(value);
+    }
+  }
+  return out;
+}
+
+function parseBridgeArgs(
+  args: string[]
+): { url?: string; config?: string } | { error: string } {
+  const out: { url?: string; config?: string } = {};
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--(url|gateway-url|config)(?:=(.*))?$/.exec(args[i]);
+    if (!m) return { error: `Unexpected argument: ${args[i]}` };
+    const value = m[2] ?? args[++i];
+    if (value === undefined || value === "") return { error: `Missing value for --${m[1]}` };
+    if (m[1] === "config") out.config = value;
+    else out.url = value;
+  }
+  return out;
+}
+
+function waitForShutdownSignal(): Promise<void> {
+  return new Promise((resolve) => {
+    const onSig = () => {
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
+      resolve();
+    };
+    process.on("SIGINT", onSig);
+    process.on("SIGTERM", onSig);
+  });
+}
 
 const STATS_DEFAULT_TOP = 10;
 
@@ -98,6 +184,8 @@ export async function dispatch(
       }
       return EXIT_CODES.USAGE_ERROR;
     }
+    const { resolveUsageDir } = await import("./usage.ts");
+    const { computeStats, formatStats, isEmptyStats } = await import("./usage-stats.ts");
     const dir = resolveUsageDir(env);
     const stats = dir
       ? computeStats(dir, { ...opts, warn: (m) => stderr.write(m) })
@@ -115,6 +203,7 @@ export async function dispatch(
 
   if (canonicalVerb === "ping") {
     try {
+      const { loadCatalog } = await import("./catalog.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       if (isJson) {
         stdout.write(
@@ -153,6 +242,9 @@ export async function dispatch(
 
   if (canonicalVerb === "list" || canonicalVerb === "search") {
     try {
+      const { loadCatalog } = await import("./catalog.ts");
+      const { listText } = await import("./format.ts");
+      const { searchCommands } = await import("./fuzzy.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const query = positional.join(" ").trim();
       let commands = catalog.commands;
@@ -219,6 +311,8 @@ export async function dispatch(
     }
 
     try {
+      const { findCommand, loadCatalog } = await import("./catalog.ts");
+      const { formatRead } = await import("./format.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const cmdName = positional[0];
       const findResult = findCommand(catalog.commands, cmdName);
@@ -296,6 +390,8 @@ export async function dispatch(
     }
 
     try {
+      const { findCommand, loadCatalog } = await import("./catalog.ts");
+      const { runCmd } = await import("./format.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const cmdName = positional[0];
       const cmdArgs = positional.slice(1);
@@ -369,6 +465,8 @@ export async function dispatch(
     const isDryRun = Boolean(parsed.flags.dryRun);
 
     try {
+      const { loadCatalog } = await import("./catalog.ts");
+      const { syncSlashCommands } = await import("./sync.ts");
       const catalog = await loadCatalog(cwd, { agentDir: env.PI_CODING_AGENT_DIR });
       const syncRes = await syncSlashCommands(outDir, cwd, {
         dryRun: isDryRun,
@@ -401,6 +499,108 @@ export async function dispatch(
       } else {
         stderr.write(`sync error: ${err?.message || "Sync failed"}\n`);
       }
+      return EXIT_CODES.RUNTIME_ERROR;
+    }
+  }
+
+  if (canonicalVerb === "serve") {
+    const opts = parseServeArgs(positional);
+    if ("error" in opts) {
+      if (isJson) {
+        stdout.write(JSON.stringify({ error: opts.error }, null, 2) + "\n");
+      } else {
+        stderr.write(`${opts.error}\nUsage: ${verbDef.usage}\n`);
+      }
+      return EXIT_CODES.USAGE_ERROR;
+    }
+    try {
+      const { expandHomePath } = await import("./config.ts");
+      const { startRemoteHttpServer } = await import("./mcp-http.ts");
+      const handle = await startRemoteHttpServer({
+        host: opts.host || "127.0.0.1",
+        port: opts.port ?? 8766,
+        cacheDir: expandHomePath(
+          opts.cacheDir || env.CMD_PALLET_CACHE_DIR || join(homedir(), ".cache", "cmd-pallet")
+        ),
+        repoUrl: opts.repoUrl || DEFAULT_REPO_URL,
+        branch: opts.branch || "main",
+        syncIntervalSeconds: opts.syncIntervalSeconds ?? 180,
+        outOfBandIndex: true,
+      });
+      if (isJson) {
+        stdout.write(JSON.stringify({ status: "listening", mode: "remote", url: handle.url }, null, 2) + "\n");
+      } else {
+        stdout.write(`cmd-pallet serve listening on ${handle.url}\n`);
+      }
+      await waitForShutdownSignal();
+      await handle.close();
+      return EXIT_CODES.OK;
+    } catch (err: any) {
+      if (isJson) {
+        stdout.write(JSON.stringify({ error: err?.message || "Serve failed" }, null, 2) + "\n");
+      } else {
+        stderr.write(`serve error: ${err?.message || "Serve failed"}\n`);
+      }
+      return EXIT_CODES.RUNTIME_ERROR;
+    }
+  }
+
+  if (canonicalVerb === "gateway") {
+    const opts = parseGatewayArgs(positional);
+    if ("error" in opts) {
+      if (isJson) {
+        stdout.write(JSON.stringify({ error: opts.error }, null, 2) + "\n");
+      } else {
+        stderr.write(`${opts.error}\nUsage: ${verbDef.usage}\n`);
+      }
+      return EXIT_CODES.USAGE_ERROR;
+    }
+    try {
+      const { expandHomePath, loadTwoLevelConfig } = await import("./config.ts");
+      const { startGatewayServer } = await import("./gateway.ts");
+      const cfg = loadTwoLevelConfig(env, opts.config);
+      if (opts.host) cfg.gateway.host = opts.host;
+      if (opts.port !== undefined) cfg.gateway.port = opts.port;
+      if (opts.cacheDir) cfg.local.cacheDir = expandHomePath(opts.cacheDir);
+
+      const handle = await startGatewayServer(cfg);
+      if (isJson) {
+        stdout.write(JSON.stringify({ status: "listening", mode: "gateway", url: handle.url }, null, 2) + "\n");
+      } else {
+        stdout.write(`cmd-pallet gateway listening on ${handle.url}\n`);
+      }
+      await waitForShutdownSignal();
+      await handle.close();
+      return EXIT_CODES.OK;
+    } catch (err: any) {
+      if (isJson) {
+        stdout.write(JSON.stringify({ error: err?.message || "Gateway failed" }, null, 2) + "\n");
+      } else {
+        stderr.write(`gateway error: ${err?.message || "Gateway failed"}\n`);
+      }
+      return EXIT_CODES.RUNTIME_ERROR;
+    }
+  }
+
+  if (canonicalVerb === "bridge") {
+    const opts = parseBridgeArgs(positional);
+    if ("error" in opts) {
+      stderr.write(`${opts.error}\nUsage: ${verbDef.usage}\n`);
+      return EXIT_CODES.USAGE_ERROR;
+    }
+    try {
+      const { loadTwoLevelConfig, normalizeGatewayMcpUrl } = await import("./config.ts");
+      const { runStdioBridge } = await import("./stdio-bridge.ts");
+      const cfg = loadTwoLevelConfig(env, opts.config);
+      const rawGatewayUrl =
+        opts.url ||
+        env.CMD_PALLET_GATEWAY_URL ||
+        `http://${cfg.gateway.host}:${cfg.gateway.port}/mcp`;
+      const gatewayUrl = normalizeGatewayMcpUrl(rawGatewayUrl);
+      await runStdioBridge({ gatewayUrl, env });
+      return EXIT_CODES.OK;
+    } catch (err: any) {
+      stderr.write(`bridge error: ${err?.message || "Bridge failed"}\n`);
       return EXIT_CODES.RUNTIME_ERROR;
     }
   }

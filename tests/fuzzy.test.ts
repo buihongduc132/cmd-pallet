@@ -87,5 +87,23 @@ describe("Fuzzy Scoring and Ranking", () => {
       const results = searchCommands(mockCommands, "nonexistent999");
       expect(results).toEqual([]);
     });
+
+    it("gap1_deduplicates_and_bounds_repeated_token_queries_under_100ms", () => {
+      const cmds469: ExternalCommand[] = Array.from({ length: 469 }, (_, i) => ({
+        name: `alpha-${String(i).padStart(3, "0")}`,
+        description: `Alpha helper command ${i}`,
+        content: `Body for command ${i} alpha`,
+        source: { agent: "pi", scope: "global", filePath: `/cmds/${i}.md` },
+      }));
+
+      const t0 = performance.now();
+      const hits = searchCommands(cmds469, "a ".repeat(2000));
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(100);
+      expect(hits.length).toBe(469);
+      expect(searchCommands(cmds469, "alpha ALPHA alpha")).toEqual(
+        searchCommands(cmds469, "alpha")
+      );
+    });
   });
 });
