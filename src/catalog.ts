@@ -13,8 +13,9 @@ import type {
   FindResult,
 } from "./types.ts";
 import { formatRead } from "./format.ts";
+import { grokCommandName } from "./naming.ts";
 
-export { formatRead };
+export { formatRead, grokCommandName };
 
 const require = createRequire(import.meta.url);
 
@@ -75,14 +76,6 @@ async function getPiDiscovery() {
     discoverCommands: discoveryMod.discoverCommands,
   };
   return piModuleCache;
-}
-
-export function grokCommandName(name: string): string {
-  return String(name || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64);
 }
 
 export function slashMarkdown(cmd: ExternalCommand): string {

@@ -59,10 +59,61 @@ export async function runCli(
   }
 }
 
+let epipeInstalled = false;
+
+export function installEpipeHandlers(): void {
+  if (epipeInstalled) return;
+  epipeInstalled = true;
+  const onError = (err: NodeJS.ErrnoException) => {
+    if (err && err.code === "EPIPE") {
+      process.exitCode = 0;
+      process.exit(0);
+    }
+    throw err;
+  };
+  process.stdout.on("error", onError);
+  process.stderr.on("error", onError);
+}
+
+function drainStream(stream: NodeJS.WriteStream): Promise<void> {
+  if (stream.destroyed || stream.writableEnded || stream.writableFinished) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (err && err.code === "EPIPE") {
+        process.exitCode = 0;
+      }
+      done();
+    };
+    stream.once("error", onError);
+    stream.once("close", done);
+    try {
+      stream.write("", () => done());
+    } catch {
+      done();
+    }
+  });
+}
+
+export async function drainAndExit(exitCode: number): Promise<never> {
+  installEpipeHandlers();
+  await Promise.all([drainStream(process.stdout), drainStream(process.stderr)]);
+  const finalCode = process.exitCode !== undefined ? Number(process.exitCode) : exitCode;
+  process.exitCode = finalCode;
+  process.exit(finalCode);
+}
+
 export async function main(): Promise<void> {
+  installEpipeHandlers();
   const exitCode = await runCli(process.argv.slice(2));
-  process.exitCode = exitCode;
-  process.exit(exitCode);
+  await drainAndExit(exitCode);
 }
 
 // Auto-run if executed directly
