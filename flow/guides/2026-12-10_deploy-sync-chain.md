@@ -39,6 +39,9 @@ edit cmd (cli-agent-cmd) / skill (cli-agent-skills) ─► commit ─► push or
 6. `scripts/emoji-sync-daemon.sh` (600 s loop) runs only: cmd emoji (`apply --prune`), cc / qox / sg sigils, gomuks, Claude Code data on its own host. It does NOT run skills, `emoji.yml`, commits or the ansible fleet, and no host runs it now (2026-12-31) → run steps 3-5 by hand.
 
 ## Gotchas (lessons 2026-12-10)
+- (2026-12-31) `regenerate-config` adds names, never drops one: an old `emoji-cmd-pallet.yml` copied from another checkout brings dead names back. Start without the file, then read the `dry-run` list: names you do not expect → set `enabled: false` for them in the local file, apply the rest.
+- (2026-12-31) Step 5 replaces the list: `dry-run` shows `-N` when the local inventory lacks live names. Merge the names of the present `emoji-data.ts` into the local inventory first → `-0`.
+- (2026-12-31) Controller is not bhd-main2 → own inventory file: this host `ansible_connection: local`, the others over ssh.
 - (2026-12-23) Host has STAGED foreign files + local commits → `git merge` refuses (non-ff needs a clean index). Do NOT stash or unstage. Build the merge in a temp worktree (`git worktree add --detach $T HEAD; git -C $T merge origin/main`), then in the clone `git merge --ff-only <that sha>`: staged files stay byte-identical when origin does not touch them. Proven on bhd-main2.
 - Shared host clone (main4) has OTHER live lanes committing / `pull --rebase` on local main → NEVER move `refs/heads/main` by hand (update-ref / reset). HEAD may be detached mid-rebase; you clobber their branch. Host busy → skip it, report, let the lane merge.
 - Plumbing merge: `git merge-tree --write-tree` exits 1 on conflict; piping to `head` hides it → check exit code unpiped; grep tree for `<<<<<<<` before commit-tree.
