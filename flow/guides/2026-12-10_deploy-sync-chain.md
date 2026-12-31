@@ -1,17 +1,18 @@
-# Deploy + sync chain — cmd change → live everywhere
+# Deploy + sync chain — cmd / skill change → live everywhere
 
 ## Rule (user 2026-12-10, HARD)
 > "all changes must always commit and push all changes and deployed and merge to main branch immediately so new cmd will take affect."
 > "current deployment must always be able to deploy to these: -- all bhd-* machine ; -- sync slack emoji -- sync slack-dashboard emoji -- sync claude emoji."
 
-A cmd change is NOT done until all 5 sinks below show it. Branch-only / local-only commit = not live.
+A cmd or skill change is NOT done until every sink below shows it. Branch-only / local-only commit = not live. Run + before/after table = cmd `vendor-omo-cmd-rollout`.
 
 ## Chain
 ```
-edit cmd (cli-agent-cmd) ─► commit ─► push origin main ─┬─► bhd-* hosts: git merge origin/main (prompts symlink = live)
-                                                        ├─► Slack cmd-pallet emoji (gen + reconcile --prune)
-                                                        ├─► slack-dashboard emoji (sync-emoji.py emoji.yml)
-                                                        └─► Claude CLI emoji plugin (reconcile + ansible fleet)
+edit cmd (cli-agent-cmd) / skill (cli-agent-skills) ─► commit ─► push origin main
+   ├─► bhd-* hosts: cmd-pallet-sync.timer (3 min) pulls ~/.cache/cmd-pallet/{repo,skills-repo} = live
+   ├─► Slack emoji: cmd (reconcile-cmd-pallet-emoji) + skill (reconcile-cli-skill-emoji) ─► commit skill inventory + images
+   ├─► slack-dashboard + sigil emoji (sync-emoji.py) ─► #slack-board refreshes its own cache from Slack
+   └─► Claude Code auto completion (reconcile-claude-cli-emoji + ansible fleet)
 ```
 
 ## Steps
@@ -20,20 +21,22 @@ edit cmd (cli-agent-cmd) ─► commit ─► push origin main ─┬─► bhd-
    - Foreign dirty hunks in same file → stage own blob only (`git hash-object -w` + `git update-index --cacheinfo`).
    - Gate before push: `python3 scripts/validate_scopes.py` = 0 issues; `doctor.py <cmd>` Failed 0.
    - Repo gates `git commit` (R-05) → `mise run git-commit -- <args>`.
-2. Deploy to every bhd-* host: `git -C <clone> fetch && git -C <clone> merge --no-edit origin/main`.
-   - Clone: main4 `/data/c4t/dev/bhd/cli-agent-cmd`; others `~/Documents/Projects/bhd/cli-agent-cmd`. `~/.pi/agent/prompts` → `cmds/pi` symlink, so merge = live.
-   - Hosts: `tailscale status | grep bhd-`. Unreachable host → list it in report, retry later.
-   - Untracked file blocks merge → `git show origin/main:<f> | cmp - <f>`; identical → move aside to `/tmp/<bak>/`, merge.
-   - Conflict with host-local unpushed commits → resolve as union, re-run validate + doctor, unstage foreign dirty files, commit locally. Call out unpushed host commits.
-   - Proof: `ls ~/.pi/agent/prompts/<new-cmd>.md` on each host; `git rev-list --left-right --count origin/main...HEAD` → left = 0.
-   - main4 extra: `cmd-pallet-sync.timer` (3 min) refreshes `~/.cache/cmd-pallet/repo` + AGY/Grok/Qoder catalogs from origin/main automatically.
-3. Slack cmd-pallet emoji — on the host with `~/.config/slackcli/workspaces.json` (bhd-main2), repo https://github.com/buihongduc132/slack-configuration:
-   - `python3 scripts/gen-cmd-pallet-emoji.py` → `python3 scripts/reconcile-cmd-pallet-emoji.py apply --prune`.
-   - Proof: `reconcile-cmd-pallet-emoji.py dry-run` → `Would add: 0` `Would remove: 0`.
-4. slack-dashboard emoji: `python3 scripts/sync-emoji.py --list flow/as-code/workspace/emoji.yml` (+ `emoji-cc-sigils.yml`, `emoji-sg-sigils.yml`). Proof: `added: 0 skipped/problem: 0` on rerun.
-5. Claude emoji: `python3 scripts/reconcile-claude-cli-emoji.py apply` → `ansible-playbook -i claude-emoji/ansible/hosts.yaml claude-emoji/ansible/deploy.yaml`.
-   - Proof: dry-run `puts=0`; PLAY RECAP `failed=0 unreachable=0` per host; `grep -c <emoji-name> ~/.agents/skills/slack-emoji-autocomplete/hooks/emoji-data.ts` > 0.
-6. Steps 3-5 = one loop in `scripts/emoji-sync-daemon.sh` (pm2 `emoji-sync`, 600 s). Daemon stopped → run steps by hand, then restart daemon.
+2. Every bhd-* host (find: `tailscale status | grep bhd-`): `cmd-pallet-sync.timer` pulls `origin/main` of both repos into `~/.cache/cmd-pallet/{repo,skills-repo}` each 3 min + refreshes AGY/Grok/Qoder catalogs. Now, not in 3 min → `systemctl --user start cmd-pallet-sync.service`.
+   - Live path (verified 2026-12-31, all online hosts): `~/.pi/agent/prompts` → `~/.cache/cmd-pallet/repo/cmds/pi`; `~/.agents/skills/<name>` → `~/.cache/cmd-pallet/skills-repo/skills/active/<name>`. Link to a work checkout (`~/Documents/Projects/bhd/…`) = stale host → repoint to the cache.
+   - Proof: `git -C ~/.cache/cmd-pallet/repo rev-parse HEAD` = `git ls-remote origin refs/heads/main` (same for `skills-repo`); `ls ~/.pi/agent/prompts/<new-cmd>.md`.
+   - Host has no timer → enable it, do not merge by hand. Unreachable host → list it in report, retry later.
+   - Work checkouts (main4 `/data/c4t/dev/bhd/cli-agent-cmd`, others `~/Documents/Projects/bhd/cli-agent-cmd`) feed no agent. Merge there = optional; gotchas below apply.
+3. Slack emoji, on a host with `~/.config/slackcli/workspaces.json` (bhd-main2, bhd-main4), in an `origin/main` worktree of https://github.com/buihongduc132/slack-configuration:
+   - `export CLI_AGENT_CMD_REPO=~/.cache/cmd-pallet/repo CLI_AGENT_SKILLS_REPO=~/.cache/cmd-pallet/skills-repo`. Because: without them the scripts read the host's work checkout, which can be behind.
+   - cmd: `python3 scripts/gen-cmd-pallet-emoji.py` → `python3 scripts/reconcile-cmd-pallet-emoji.py dry-run` → `apply`.
+   - skill: `python3 scripts/reconcile-cli-skill-emoji.py regenerate-config` → `generate-images` → `dry-run` → `apply`.
+   - `--prune` only when both sources are 0 behind origin AND `dry-run --prune` lists only names this change removes. Else add only.
+   - Commit + push `flow/as-code/workspace/emoji-cli-skill.yml` + new `assets/emoji/cli-skill/*.png` (explicit paths; not the canary image). `emoji-cmd-pallet.yml` = gitignored since `fd96f2d`, nothing to commit.
+   - Proof: `dry-run` → `Would add: 0`. `Would remove: 0` without `--prune` proves nothing: it is always 0.
+4. slack-dashboard + sigils: `python3 scripts/sync-emoji.py --list flow/as-code/workspace/<f>` for `emoji.yml`, `emoji-cc-sigils.yml`, `emoji-qox-sigils.yml`, `emoji-sg-sigils.yml`. Proof: `added: 0 skipped/problem: 0` on rerun. #slack-board proof: `GET /api/snapshot` → `slack_emoji[].name`.
+5. Claude Code auto completion: `python3 scripts/reconcile-claude-cli-emoji.py apply` → `ansible-playbook -i claude-emoji/ansible/hosts.yaml claude-emoji/ansible/deploy.yaml` (inventory says bhd-main2 = local → run it there).
+   - Proof: dry-run `puts=0`; PLAY RECAP `failed=0 unreachable=0` per host; `grep -c <emoji-name> ~/.agents/skills/slack-emoji-autocomplete/hooks/emoji-data.ts` > 0 on each host.
+6. `scripts/emoji-sync-daemon.sh` (600 s loop) runs only: cmd emoji (`apply --prune`), cc / qox / sg sigils, gomuks, Claude Code data on its own host. It does NOT run skills, `emoji.yml`, commits or the ansible fleet, and no host runs it now (2026-12-31) → run steps 3-5 by hand.
 
 ## Gotchas (lessons 2026-12-10)
 - (2026-12-23) Host has STAGED foreign files + local commits → `git merge` refuses (non-ff needs a clean index). Do NOT stash or unstage. Build the merge in a temp worktree (`git worktree add --detach $T HEAD; git -C $T merge origin/main`), then in the clone `git merge --ff-only <that sha>`: staged files stay byte-identical when origin does not touch them. Proven on bhd-main2.
@@ -42,12 +45,13 @@ edit cmd (cli-agent-cmd) ─► commit ─► push origin main ─┬─► bhd-
 - zsh does NOT word-split `$VAR` in `for f in $FILES` → run such loops under `bash -c`.
 - `git stash` blocked by git-guard on cmd repo → do not stash foreign dirty files; merge only when the merge touches no dirty path.
 - (2026-12-18) Bare `git fetch -q` under `timeout` can fail SILENTLY → stale `origin/main`, push rejected. Use `git fetch origin main` and confirm with `git ls-remote origin refs/heads/main`.
+- (2026-12-23) main2 `emoji-sync` daemon runs `apply --prune` from main2's LOCAL cli-agent-cmd checkout (`CMD_DIRS` hardcoded). main2 merge blocked (foreign lane WIP on incoming paths) → new cmd emoji added by hand get pruned within 600 s. Do NOT touch the WIP; add-only apply from an origin/main worktree (patched `CMD_DIRS`, no `--prune`) is temporary; real fix = main2 merges, then daemon converges.
 - (2026-12-18) Union-merge (`git merge-file --union`) of family yml / scopes.yml leaves DUPLICATE keys; `yaml.safe_load` hides them (last wins). Check with a strict duplicate-key loader, then fix `members_count` via `validate_scopes.py`.
 
-## Known gaps (2026-12-10)
-- pm2 `emoji-sync` on bhd-main2 = stopped; its slack-configuration checkout is 324 commits behind origin.
+## Known gaps (2026-12-31)
+- Emoji steps 3-5 have no timer: nothing enrols a new cmd / skill until someone runs this chain.
 - `slackcli` not on non-interactive ssh PATH → use reconcile dry-run as proof.
-- bhd-main, bhd-main3, bhd-mac1: ssh timeout; bhd-yoga: no DNS.
+- bhd-main, bhd-main3, bhd-mac1: offline.
 
 ## Related threads
 - Trigger: https://dy-swarm.slack.com/archives/C0C3ZSV856Z/p1796886809449579?thread_ts=1796886809.034729
