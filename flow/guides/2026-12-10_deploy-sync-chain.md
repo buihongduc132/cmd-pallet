@@ -4,7 +4,7 @@
 > "all changes must always commit and push all changes and deployed and merge to main branch immediately so new cmd will take affect."
 > "current deployment must always be able to deploy to these: -- all bhd-* machine ; -- sync slack emoji -- sync slack-dashboard emoji -- sync claude emoji."
 
-A cmd or skill change is NOT done until every sink below shows it. Branch-only / local-only commit = not live. Run + before/after table = cmd `vendor-omo-cmd-rollout`.
+A cmd or skill change is NOT done until every sink below shows it. Branch-only / local-only commit = not live; open PR = NOT done: merge your own PR. Checks + any required review / verify gate pass → merge + deploy + sync = user's standing consent, NEVER ask (words + limits: `cli-agent-cmd/cmds/pi/to-pi-cmd.md` ## Ship). Run + before/after table = cmd `vendor-omo-cmd-rollout`.
 
 ## Chain
 ```
@@ -24,7 +24,7 @@ edit cmd (cli-agent-cmd) / skill (cli-agent-skills) ─► commit ─► push or
 2. Every bhd-* host (find: `tailscale status | grep bhd-`): `cmd-pallet-sync.timer` pulls `origin/main` of both repos into `~/.cache/cmd-pallet/{repo,skills-repo}` each 3 min + refreshes AGY/Grok/Qoder catalogs. Now, not in 3 min → `systemctl --user start cmd-pallet-sync.service`.
    - Live path (verified 2026-12-31, all online hosts): `~/.pi/agent/prompts` → `~/.cache/cmd-pallet/repo/cmds/pi`; `~/.agents/skills/<name>` → `~/.cache/cmd-pallet/skills-repo/skills/active/<name>`. Same for `~/.pi/agent/cmd-family` → `repo/cmd-family`, `~/.pi/agent/skills` → `skills-repo/skills`. Link to a work checkout (`~/Documents/Projects/bhd/…`) = stale host → repoint to the cache. The pi ladder keeps such a link (pi-plugins ≥ `18208e5b`); dev + staging stages link to the checkout, that is normal.
    - Proof: `git -C ~/.cache/cmd-pallet/repo rev-parse HEAD` = `git ls-remote origin refs/heads/main` (same for `skills-repo`); `ls ~/.pi/agent/prompts/<new-cmd>.md`.
-   - Host has no timer → enable it, do not merge by hand. Unreachable host → list it in report, retry later.
+   - Host has no timer → enable it, do not merge by hand. Offline / unreachable host → name it in report; cmds + skills catch up by its sync timer. Claude emoji data has no timer: rerun step 5 (Claude emoji) when the host is back.
    - Work checkouts (main4 `/data/c4t/dev/bhd/cli-agent-cmd`, others `~/Documents/Projects/bhd/cli-agent-cmd`) feed no agent. Merge there = optional; gotchas below apply.
 3. Slack emoji, on a host with `~/.config/slackcli/workspaces.json` (bhd-main2, bhd-main4), in an `origin/main` worktree of https://github.com/buihongduc132/slack-configuration:
    - `export CLI_AGENT_CMD_REPO=~/.cache/cmd-pallet/repo CLI_AGENT_SKILLS_REPO=~/.cache/cmd-pallet/skills-repo`. Because: without them the scripts read the host's work checkout, which can be behind.
